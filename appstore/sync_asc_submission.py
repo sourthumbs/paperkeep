@@ -272,7 +272,7 @@ def main() -> int:
         )
 
     # 4. Attach latest VALID build if present
-    builds = asc("GET", f"/v1/apps/{aid}/builds?filter[processingState]=VALID&sort=-uploadedDate&limit=5")["data"]
+    builds = asc("GET", f"/v1/builds?filter[app]={aid}&filter[processingState]=VALID&sort=-uploadedDate&limit=5")["data"]
     if builds:
         bid = builds[0]["id"]
         asc(
@@ -281,6 +281,11 @@ def main() -> int:
             {"data": {"type": "builds", "id": bid}},
         )
         print(f"Attached latest VALID build {builds[0]['attributes']['version']} ({bid})")
+    else:
+        pending = asc("GET", f"/v1/builds?filter[app]={aid}&sort=-uploadedDate&limit=5")["data"]
+        if pending:
+            b = pending[0]["attributes"]
+            print(f"Latest build {b.get('version')} is currently {b.get('processingState')} in Apple processing.")
 
     print("Paperkeep App Store Connect metadata & screenshots sync COMPLETE!")
     return 0
