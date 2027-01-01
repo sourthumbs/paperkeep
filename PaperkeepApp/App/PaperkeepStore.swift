@@ -279,6 +279,50 @@ public final class PaperkeepStore {
         }
     }
 
+    public func updateAdjustments(docID: UUID, pageID: UUID, adjustments: PageAdjustments) async {
+        guard var doc = document(id: docID) else { return }
+        pushUndo(doc: doc, label: "Photo Adjustments")
+        guard DocumentMutationEngine.updateAdjustments(in: &doc, pageID: pageID, adjustments: adjustments) else { return }
+        do {
+            try await repository.saveManifest(doc)
+            try await reloadLists()
+            enqueueProcessing(docID: docID, pageID: pageID)
+            showBanner(adjustments.isNeutral ? "Reset adjustments." : "Saved photo adjustments.")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Explicit, reversible user-triggered trim of empty outer white margins (never applied silently!).
+    public func trimBlankMargins(docID: UUID, pageID: UUID) async {
+        guard let doc = document(id: docID),
+              let page = doc.pages.first(where: { $0.id == pageID }),
+              page.sourceKind != .pdfImport else { return }
+        let origURL = repository.originalFileURL(docID: docID, page: page)
+        let edits = page.edits
+        do {
+            let trimmed = try await Task.detached(priority: .userInitiated) {
+                try ImageProcessingEngine.processPage(
+                    originalURL: origURL,
+                    edits: edits,
+                    trimDeadOuterMargin: true
+                )
+            }.value
+            pushUndo(doc: doc, label: "Trim Blank Margins")
+            _ = try await repository.retakePage(
+                docID: docID,
+                pageID: pageID,
+                newOriginalData: trimmed.jpegData,
+                retainOldAssetsForUndo: true
+            )
+            try await reloadLists()
+            enqueueProcessing(docID: docID, pageID: pageID, autoDetectQuad: false)
+            showBanner("Trimmed blank margins. Tap Undo to restore.")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     public func updateCrop(docID: UUID, pageID: UUID, quad: NormalizedQuad) async {
         guard var doc = document(id: docID) else { return }
         pushUndo(doc: doc, label: "Crop")

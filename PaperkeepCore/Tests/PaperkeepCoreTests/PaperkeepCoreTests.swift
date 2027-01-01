@@ -157,12 +157,31 @@ final class PaperkeepCoreTests: XCTestCase {
         XCTAssertTrue(fired, "Mild elderly hand tremor must not prevent auto-capture")
 
         // After committing a card front, leaving the card in place MUST NOT duplicate-capture!
-        policy.markCaptureCommitted(quad: baseQuad, isCardFront: true)
-        for step in 0..<10 {
-            let d = policy.process(FrameObservation(timestamp: 2.0 + Double(step) * 0.15, quad: baseQuad, confidence: 0.95, sharpnessScore: 0.9, sceneDeltaFromLastCapture: 0.05))
+        policy.markCaptureCommitted(quad: baseQuad, at: 1.5, isCardFront: true)
+        for step in 0..<20 {
+            let d = policy.process(FrameObservation(timestamp: 2.0 + Double(step) * 0.25, quad: baseQuad, confidence: 0.95, sharpnessScore: 0.9, sceneDeltaFromLastCapture: 0.05))
             XCTAssertFalse(d.shouldAutoCapture, "Must suppress duplicate capture of same card front")
             XCTAssertEqual(d.guidance, .turnCardOver)
         }
+        // Unknown (nil) delta MUST NEVER trigger automatic recapture either!
+        for step in 0..<20 {
+            let d = policy.process(FrameObservation(timestamp: 8.0 + Double(step) * 0.25, quad: baseQuad, confidence: 0.95, sharpnessScore: 0.9, sceneDeltaFromLastCapture: nil))
+            XCTAssertFalse(d.shouldAutoCapture, "M5 P0: nil sceneDelta must NEVER authorize duplicate auto-capture!")
+        }
+        // Brief detector flicker (0.2s) followed by same unchanged page MUST NOT re-fire!
+        _ = policy.process(FrameObservation(timestamp: 14.0, quad: nil, confidence: 0.0))
+        _ = policy.process(FrameObservation(timestamp: 14.2, quad: nil, confidence: 0.0))
+        for step in 0..<10 {
+            let d = policy.process(FrameObservation(timestamp: 14.4 + Double(step) * 0.2, quad: baseQuad, confidence: 0.95, sharpnessScore: 0.9, sceneDeltaFromLastCapture: 0.06))
+            XCTAssertFalse(d.shouldAutoCapture, "Brief detector blink must NOT trigger duplicate capture of same page!")
+        }
+        // Sustained visual change (new page, delta=0.48) AFTER cooldown MUST re-arm and capture the new page!
+        var secondCaptured = false
+        for step in 0..<18 {
+            let d = policy.process(FrameObservation(timestamp: 17.0 + Double(step) * 0.15, quad: baseQuad, confidence: 0.95, sharpnessScore: 0.9, sceneDeltaFromLastCapture: 0.48))
+            if d.shouldAutoCapture { secondCaptured = true; break }
+        }
+        XCTAssertTrue(secondCaptured, "Genuinely new page with sustained visual change must re-arm and capture!")
 
         // Heavy prolonged shake (>6s) must calmly offer the manual shutter button (never trap user!)
         policy.reset()
@@ -739,6 +758,97 @@ final class PaperkeepCoreTests: XCTestCase {
                 XCTFail("Unexpected PDFExportError: \(err)")
             }
         }
+    }
+
+    // MARK: - 11. M5 Red Team: LumaFingerprint, Granular Photo Adjustments, Outer Dead-Border Trim & Multi-Color Vector Ink
+
+    func testM5LumaFingerprintAdjustmentsTrimAndMultiColorInk() async throws {
+        // 1. LumaFingerprint invariance under global brightness shift vs real page change
+        var pageA = [Float](repeating: 0.95, count: 1024)
+        for row in 4..<12 { for col in 4..<28 { pageA[row * 32 + col] = 0.15 } }
+        let pageADimmer = pageA.map { max(0, $0 * 0.72) } // Torch/shadow shift on SAME page!
+        var pageB = [Float](repeating: 0.95, count: 1024)
+        for row in 18..<28 { for col in 2..<14 { pageB[row * 32 + col] = 0.12 } }
+
+        let fpA = LumaFingerprint(gridSize: 32, rawLuma01: pageA)
+        let fpADimmer = LumaFingerprint(gridSize: 32, rawLuma01: pageADimmer)
+        let fpB = LumaFingerprint(gridSize: 32, rawLuma01: pageB)
+        XCTAssertLessThan(fpA.distance(to: fpADimmer), 0.12, "Torch/brightness change on same page must stay low distance")
+        XCTAssertGreaterThan(fpA.distance(to: fpB), 0.35, "Different page must produce high visual distance")
+
+        // 2. SignatureInkSwatch hex parsing, formatting & contrast check
+        let crimson = SignatureInkSwatch.parseSRGBHex("#A21D32")
+        XCTAssertEqual(SignatureInkSwatch.formatSRGBHex(r: crimson.r, g: crimson.g, b: crimson.b), "#A21D32")
+        XCTAssertFalse(SignatureInkSwatch.isLowContrastOnWhite("#A21D32"))
+        XCTAssertTrue(SignatureInkSwatch.isLowContrastOnWhite("#FFF9B0"))
+
+        // 3. PageAdjustments render + backward-compatible decoding + outer dead-border trim preserves text!
+        let (repo, tmpDir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let jpeg = try renderSyntheticDocumentJPEG(
+            width: 1200,
+            height: 1600,
+            labels: [
+                ("TOP EDGE HEADER", CGPoint(x: 0.18, y: 0.80), 42),
+                ("BOTTOM EDGE FOOTER", CGPoint(x: 0.18, y: 0.20), 42),
+            ]
+        )
+        var doc = try await repo.createDocument(title: "M5 Adjustments & Color Ink")
+        let (d1, page) = try await repo.appendCapturedPage(to: doc.id, originalData: jpeg)
+        doc = d1
+
+        let customAdj = PageAdjustments(exposureEV: 0.45, contrast: 1.25, shadowLift: 0.35, highlightRecovery: 0.2, sharpness: 0.4, warmth: -0.15, saturation: 1.1)
+        XCTAssertTrue(DocumentMutationEngine.updateAdjustments(in: &doc, pageID: page.id, adjustments: customAdj))
+        XCTAssertTrue(DocumentMutationEngine.updateCrop(in: &doc, pageID: page.id, cropQuad: NormalizedQuad(
+            topLeft: NormalizedPoint(x: 0.04, y: 0.96),
+            topRight: NormalizedPoint(x: 0.96, y: 0.96),
+            bottomRight: NormalizedPoint(x: 0.96, y: 0.04),
+            bottomLeft: NormalizedPoint(x: 0.04, y: 0.04)
+        )))
+
+        // Add multi-color vector signatures (Crimson Red + Forest Green)
+        let sigRed = SignaturePlacement(
+            strokes: [SignatureStroke(points: [NormalizedPoint(x: 0.1, y: 0.3), NormalizedPoint(x: 0.9, y: 0.7)])],
+            placementRect: NormalizedRect(x: 0.1, y: 0.05, width: 0.35, height: 0.1),
+            inkHex: "#A21D32"
+        )
+        let sigGreen = SignaturePlacement(
+            strokes: [SignatureStroke(points: [NormalizedPoint(x: 0.1, y: 0.7), NormalizedPoint(x: 0.9, y: 0.3)])],
+            placementRect: NormalizedRect(x: 0.55, y: 0.05, width: 0.35, height: 0.1),
+            inkHex: "#145C38"
+        )
+        XCTAssertTrue(DocumentMutationEngine.addSignature(in: &doc, pageID: page.id, signature: sigRed))
+        XCTAssertTrue(DocumentMutationEngine.addSignature(in: &doc, pageID: page.id, signature: sigGreen))
+        try await repo.saveManifest(doc)
+
+        let processed = try ImageProcessingEngine.processPage(
+            originalURL: repo.originalFileURL(docID: doc.id, page: doc.pages[0]),
+            edits: doc.pages[0].edits,
+            trimDeadOuterMargin: true
+        )
+        // Outer dead margin should trim cleanly while keeping both TOP and BOTTOM text intact!
+        XCTAssertLessThan(processed.pixelHeight, 1540)
+        doc = try await repo.saveProcessedAssets(
+            docID: doc.id, pageID: page.id, expectedRevision: doc.pages[0].edits.processingRevision,
+            processedData: processed.jpegData, thumbnailData: processed.thumbnailData,
+            pixelWidth: processed.pixelWidth, pixelHeight: processed.pixelHeight
+        ).document
+        let ocr = try LocalOCREngine.recognizeText(imageURL: repo.processedFileURL(docID: doc.id, page: doc.pages[0])!, processingRevision: doc.pages[0].edits.processingRevision)
+        XCTAssertTrue(ocr.fullText.uppercased().contains("TOP EDGE"), "Trim must never clip top text: \(ocr.fullText)")
+        XCTAssertTrue(ocr.fullText.uppercased().contains("BOTTOM EDGE"), "Trim must never clip bottom text: \(ocr.fullText)")
+        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: page.id, record: ocr).document
+
+        // Fast interactive preview renders cleanly too
+        let previewCG = try ImageProcessingEngine.renderAdjustmentPreview(
+            originalURL: repo.originalFileURL(docID: doc.id, page: doc.pages[0]),
+            edits: doc.pages[0].edits
+        )
+        XCTAssertGreaterThan(previewCG.width, 100)
+
+        let outPDF = tmpDir.appendingPathComponent("m5_multicolor.pdf")
+        let res = try await SearchablePDFEngine.exportPDF(document: doc, repository: repo, destinationURL: outPDF)
+        XCTAssertEqual(res.pageCount, 1)
     }
 
     private func currentPhysicalFootprintMiB() -> Double {

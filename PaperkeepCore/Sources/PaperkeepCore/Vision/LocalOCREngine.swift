@@ -172,7 +172,7 @@ public enum LocalOCREngine {
                 minArea: 0.16,
                 maxCornerAngleDeviationDegrees: 18.0,
                 maxOppositeSideRatio: 1.25,
-                outwardPadding: 0.02
+                outwardPadding: 0.002
             ) {
                 return clean
             }
@@ -200,7 +200,7 @@ public enum LocalOCREngine {
                 minArea: 0.16,
                 maxCornerAngleDeviationDegrees: 18.0,
                 maxOppositeSideRatio: 1.25,
-                outwardPadding: 0.02
+                outwardPadding: 0.002
             ) {
                 return clean
             }

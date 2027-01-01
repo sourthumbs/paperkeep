@@ -475,6 +475,7 @@ public struct CameraScanView: View {
             let targetDocID = result.context.targetDocumentID
             if let retakeID = result.context.retakePageID {
                 await store.retakePage(docID: targetDocID, pageID: retakeID, newJPEG: result.jpegData)
+                camera.confirmCapturePersisted(captureID: result.context.captureID, isCardFront: false)
                 triggerCaptureSuccessFeedback(pageNumber: 1, isCardFront: false)
                 onFinished(targetDocID)
                 return
@@ -489,9 +490,10 @@ public struct CameraScanView: View {
                 looksLikeCard: result.looksLikeCard
             )
 
-            // P0.4: Haptic, flash, paper-stack spring & voice confirmation ONLY AFTER durable persistence succeeds!
+            // M5.1 P0.1: Haptic, flash, paper-stack spring & committed fingerprint ONLY AFTER durable persistence succeeds!
             let shouldOfferCardBack = result.looksLikeCard && updatedDoc.pages.count == 1
             cardFlipPromptActive = shouldOfferCardBack
+            camera.confirmCapturePersisted(captureID: result.context.captureID, isCardFront: shouldOfferCardBack)
             triggerCaptureSuccessFeedback(pageNumber: updatedDoc.pages.count, isCardFront: shouldOfferCardBack)
 
             if isCardBack && updatedDoc.pages.count == 2 {
@@ -499,6 +501,7 @@ public struct CameraScanView: View {
                 onFinished(targetDocID)
             }
         } catch {
+            camera.cancelCaptureIfFailed(captureID: result.context.captureID)
             store.showBanner("Could not save scan. Please check available iPhone storage.")
         }
     }

@@ -46,6 +46,17 @@ public enum DocumentMutationEngine {
         return true
     }
 
+    public static func updateAdjustments(in doc: inout ScanDocument, pageID: UUID, adjustments: PageAdjustments, now: Date = Date()) -> Bool {
+        guard let idx = doc.pages.firstIndex(where: { $0.id == pageID }) else { return false }
+        guard doc.pages[idx].edits.adjustments != adjustments else { return false }
+        doc.pages[idx].edits.adjustments = adjustments
+        doc.pages[idx].edits.processingRevision += 1
+        doc.pages[idx].processedFilename = nil
+        doc.pages[idx].ocrRevision = nil
+        doc.updatedAt = now
+        return true
+    }
+
     public static func addSignature(in doc: inout ScanDocument, pageID: UUID, signature: SignaturePlacement, now: Date = Date()) -> Bool {
         guard let idx = doc.pages.firstIndex(where: { $0.id == pageID }) else { return false }
         doc.pages[idx].edits.signatures.append(signature)

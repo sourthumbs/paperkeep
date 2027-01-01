@@ -168,6 +168,15 @@ final class PaperkeepAppTests: XCTestCase {
         await fulfillment(of: [exp], timeout: 3.0)
         XCTAssertEqual(deliveredResult?.context.targetDocumentID, docA, "P0.3: Capture must stay bound to original targetDocumentID!")
         XCTAssertGreaterThan(deliveredResult?.jpegData.count ?? 0, 5000)
+
+        // M5.1 P0.1: Capture transaction MUST remain locked until durable persistence confirms or cancels!
+        XCTAssertTrue(controller.isCapturingPhoto)
+        // Stale wrong captureID must NOT unlock active transaction
+        controller.confirmCapturePersisted(captureID: UUID(), isCardFront: false)
+        XCTAssertTrue(controller.isCapturingPhoto)
+        // Cancel on simulated persistence failure unlocks for clean retry
+        controller.cancelCaptureIfFailed(captureID: deliveredResult?.context.captureID)
+        XCTAssertFalse(controller.isCapturingPhoto)
     }
 
     @MainActor

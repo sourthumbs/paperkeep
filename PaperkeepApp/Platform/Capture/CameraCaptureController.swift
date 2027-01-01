@@ -65,9 +65,18 @@ public final class CameraCaptureController {
     public var activeCaptureContext: CaptureContext?
     public var onCaptureCompleted: ((CapturedFrameResult) -> Void)?
 
+    private struct CaptureTransaction {
+        let captureID: UUID
+        let fingerprint: LumaFingerprint?
+        let quad: NormalizedQuad?
+    }
+
     private var policy = CaptureStabilityPolicy()
     private let worker = CaptureSessionWorker()
     private var interruptionObservers: [NSObjectProtocol] = []
+    private var latestFrameFingerprint: LumaFingerprint?
+    private var activeTransaction: CaptureTransaction?
+    private var lastCommittedFingerprint: LumaFingerprint?
 
     public var previewSession: AVCaptureSession {
         worker.session
@@ -84,9 +93,9 @@ public final class CameraCaptureController {
         self.authorizationState = Self.currentAuthorizationState(hasHardware: backCamera != nil)
         #endif
 
-        worker.onFrameAnalyzed = { [weak self] quad, confidence, sharpness in
+        worker.onFrameAnalyzed = { [weak self] quad, confidence, sharpness, fingerprint in
             Task { @MainActor [weak self] in
-                self?.handleAnalyzedFrame(quad: quad, confidence: confidence, sharpness: sharpness)
+                self?.handleAnalyzedFrame(quad: quad, confidence: confidence, sharpness: sharpness, fingerprint: fingerprint)
             }
         }
         worker.onPhotoCaptured = { [weak self] context, result in
@@ -127,6 +136,9 @@ public final class CameraCaptureController {
         installInterruptionObservers()
         errorMessage = nil
         policy.reset()
+        latestFrameFingerprint = nil
+        activeTransaction = nil
+        lastCommittedFingerprint = nil
         worker.configureAndStart { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -164,36 +176,66 @@ public final class CameraCaptureController {
         worker.focus(at: point)
     }
 
-    public func resetPolicyForNextPage(isCardFrontJustCaptured: Bool = false) {
-        if isCardFrontJustCaptured {
-            policy.markCaptureCommitted(quad: detectedQuad, isCardFront: true)
-            guidance = .turnCardOver
-        } else {
-            policy.markCaptureCommitted(quad: detectedQuad, isCardFront: false)
+    /// M5.1 P0.1: Commit the captured page's fingerprint ONLY after durable disk persistence succeeds,
+    /// verified against the exact transaction `captureID`!
+    public func confirmCapturePersisted(captureID: UUID, isCardFront: Bool) {
+        guard let tx = activeTransaction, tx.captureID == captureID else {
+            return
         }
+        if let fp = tx.fingerprint {
+            lastCommittedFingerprint = fp
+        }
+        activeTransaction = nil
+        isCapturingPhoto = false
+        policy.markCaptureCommitted(quad: tx.quad ?? detectedQuad, at: CACurrentMediaTime(), isCardFront: isCardFront)
+        guidance = isCardFront ? .turnCardOver : .readyForNextPage
         stabilityProgress = 0
     }
 
-    /// Always-available manual shutter (elderly safety escape — never blocked by stability timer!).
+    /// M5.1 P0.1: On capture OR persistence failure, preserve the PREVIOUS committed fingerprint untouched
+    /// and allow the user to retry the exact same page!
+    public func cancelCaptureIfFailed(captureID: UUID? = nil) {
+        if let cid = captureID, let tx = activeTransaction, tx.captureID != cid {
+            return
+        }
+        activeTransaction = nil
+        isCapturingPhoto = false
+        policy.cancelInFlightCapture()
+        stabilityProgress = 0
+    }
+
+    /// Always-available manual shutter (elderly safety escape — never blocked by duplicate suppression,
+    /// serialized cleanly while a capture/persistence transaction is in flight).
     public func triggerManualCapture(context overrideContext: CaptureContext? = nil) {
-        guard !isCapturingPhoto else { return }
-        let ctx = overrideContext ?? activeCaptureContext ?? CaptureContext(targetDocumentID: UUID())
+        guard !isCapturingPhoto, activeTransaction == nil else { return }
+        let base = overrideContext ?? activeCaptureContext ?? CaptureContext(targetDocumentID: UUID())
+        let ctx = CaptureContext(captureID: UUID(), targetDocumentID: base.targetDocumentID, retakePageID: base.retakePageID)
+        activeTransaction = CaptureTransaction(captureID: ctx.captureID, fingerprint: latestFrameFingerprint, quad: detectedQuad)
+        isCapturingPhoto = true
         if !isHardwareCameraAvailable {
             captureSyntheticDemoPage(context: ctx)
             return
         }
-        isCapturingPhoto = true
         worker.captureStillPhoto(context: ctx)
     }
 
-    private func handleAnalyzedFrame(quad: NormalizedQuad?, confidence: Double, sharpness: Double) {
-        guard isRunning, !isInterrupted, !isCapturingPhoto else { return }
+    private func handleAnalyzedFrame(quad: NormalizedQuad?, confidence: Double, sharpness: Double, fingerprint: LumaFingerprint?) {
+        guard isRunning, !isInterrupted, !isCapturingPhoto, activeTransaction == nil else { return }
         let now = CACurrentMediaTime()
+        latestFrameFingerprint = fingerprint
+        let delta: Double?
+        if let committed = lastCommittedFingerprint, let current = fingerprint {
+            delta = current.distance(to: committed)
+        } else {
+            delta = nil
+        }
+
         let obs = FrameObservation(
             timestamp: now,
             quad: quad,
             confidence: confidence,
-            sharpnessScore: sharpness
+            sharpnessScore: sharpness,
+            sceneDeltaFromLastCapture: delta
         )
         let decision = policy.process(obs)
         self.detectedQuad = decision.smoothedQuad
@@ -205,23 +247,30 @@ public final class CameraCaptureController {
         }
         self.looksLikeCard = decision.looksLikeCard
 
-        if autoCaptureEnabled && decision.shouldAutoCapture && !isCapturingPhoto,
+        if autoCaptureEnabled && decision.shouldAutoCapture && !isCapturingPhoto && activeTransaction == nil,
            let ctx = activeCaptureContext {
-            isCapturingPhoto = true
-            worker.captureStillPhoto(context: CaptureContext(
+            let txCtx = CaptureContext(
                 captureID: UUID(),
                 targetDocumentID: ctx.targetDocumentID,
                 retakePageID: ctx.retakePageID
-            ))
+            )
+            // Enter capturing transaction SYNCHRONOUSLY before async photo dispatch (M5.1 P0.1!)
+            isCapturingPhoto = true
+            activeTransaction = CaptureTransaction(
+                captureID: txCtx.captureID,
+                fingerprint: fingerprint,
+                quad: decision.smoothedQuad ?? quad
+            )
+            worker.captureStillPhoto(context: txCtx)
         }
     }
 
     private func handleCapturedPhoto(context: CaptureContext, result: Result<Data, Error>) {
-        isCapturingPhoto = false
         switch result {
         case .success(let jpegData):
+            // Keep `isCapturingPhoto == true` and `activeTransaction` locked until durable disk persistence
+            // calls `confirmCapturePersisted(captureID:)` or `cancelCaptureIfFailed(captureID:)`!
             let isCard = looksLikeCard
-            policy.markCaptureCommitted(quad: detectedQuad, isCardFront: isCard)
             stabilityProgress = 0
             onCaptureCompleted?(CapturedFrameResult(
                 context: context,
@@ -229,22 +278,21 @@ public final class CameraCaptureController {
                 looksLikeCard: isCard
             ))
         case .failure(let err):
+            cancelCaptureIfFailed(captureID: context.captureID)
             errorMessage = err.localizedDescription
         }
     }
 
-    /// Simulator / hardware-unavailable helper that renders a crisp sample scanned page
-    /// so end-to-end Simulator verification & UI tests exercise the full Paperkeep pipeline.
     private func captureSyntheticDemoPage(context: CaptureContext) {
-        isCapturingPhoto = true
         let pageData = Self.renderSimulatorSampleDocumentJPEG()
-        isCapturingPhoto = false
         if let pageData {
             onCaptureCompleted?(CapturedFrameResult(
                 context: context,
                 jpegData: pageData,
                 looksLikeCard: false
             ))
+        } else {
+            cancelCaptureIfFailed(captureID: context.captureID)
         }
     }
 
@@ -327,7 +375,7 @@ private final class CaptureSessionWorker: NSObject, AVCaptureVideoDataOutputSamp
     private let contextLock = NSLock()
     private var pendingContexts: [Int64: CaptureContext] = [:]
 
-    var onFrameAnalyzed: (@Sendable (NormalizedQuad?, Double, Double) -> Void)?
+    var onFrameAnalyzed: (@Sendable (NormalizedQuad?, Double, Double, LumaFingerprint?) -> Void)?
     var onPhotoCaptured: (@Sendable (CaptureContext, Result<Data, Error>) -> Void)?
 
     func configureAndStart(completion: @escaping @Sendable (Result<Bool, Error>) -> Void) {
@@ -497,11 +545,12 @@ private final class CaptureSessionWorker: NSObject, AVCaptureVideoDataOutputSamp
                     raw,
                     imageAspect: portraitAspect,
                     minArea: 0.14,
-                    maxCornerAngleDeviationDegrees: 20.0,
-                    maxOppositeSideRatio: 1.28,
-                    outwardPadding: 0.015
+                    maxCornerAngleDeviationDegrees: 18.0,
+                    maxOppositeSideRatio: 1.24,
+                    outwardPadding: 0.006
                 ) {
-                    onFrameAnalyzed?(clean, Double(obs.confidence), 0.85)
+                    let fp = Self.sampleLumaFingerprint(from: pixelBuffer, quad: clean)
+                    onFrameAnalyzed?(clean, Double(obs.confidence), 0.85, fp)
                     return
                 }
             }
@@ -529,18 +578,74 @@ private final class CaptureSessionWorker: NSObject, AVCaptureVideoDataOutputSamp
                     raw,
                     imageAspect: portraitAspect,
                     minArea: 0.14,
-                    maxCornerAngleDeviationDegrees: 20.0,
-                    maxOppositeSideRatio: 1.28,
-                    outwardPadding: 0.015
+                    maxCornerAngleDeviationDegrees: 18.0,
+                    maxOppositeSideRatio: 1.24,
+                    outwardPadding: 0.006
                 ) {
-                    onFrameAnalyzed?(clean, Double(obs.confidence), 0.82)
+                    let fp = Self.sampleLumaFingerprint(from: pixelBuffer, quad: clean)
+                    onFrameAnalyzed?(clean, Double(obs.confidence), 0.82, fp)
                     return
                 }
             }
-            onFrameAnalyzed?(nil, 0.0, 0.80)
+            onFrameAnalyzed?(nil, 0.0, 0.80, nil)
         } catch {
-            onFrameAnalyzed?(nil, 0.0, 0.80)
+            onFrameAnalyzed?(nil, 0.0, 0.80, nil)
         }
+    }
+
+    /// Sample a perspective-normalized 32x32 luma fingerprint directly from the CVPixelBuffer Y-plane (<0.1ms).
+    /// Respects `bytesPerRow` and biplanar format safely without allocating CoreImage bitmaps.
+    private static func sampleLumaFingerprint(from pixelBuffer: CVPixelBuffer, quad: NormalizedQuad) -> LumaFingerprint? {
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        let planeCount = CVPixelBufferGetPlaneCount(pixelBuffer)
+        let basePtr: UnsafeMutableRawPointer?
+        let width: Int
+        let height: Int
+        let bytesPerRow: Int
+        let strideBytes: Int
+
+        if planeCount >= 1 {
+            basePtr = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)
+            width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+            height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+            bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+            strideBytes = 1
+        } else {
+            basePtr = CVPixelBufferGetBaseAddress(pixelBuffer)
+            width = CVPixelBufferGetWidth(pixelBuffer)
+            height = CVPixelBufferGetHeight(pixelBuffer)
+            bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            strideBytes = max(1, bytesPerRow / max(1, width))
+        }
+        guard let ptr = basePtr, width >= 16, height >= 16 else { return nil }
+        let buf = ptr.assumingMemoryBound(to: UInt8.self)
+
+        let grid = 32
+        var raw = [Float]()
+        raw.reserveCapacity(grid * grid)
+
+        // Bilinear grid inside the detected quad, mapped to landscape sensor coordinates via visionPortraitToCaptureDevicePoint!
+        for gy in 0..<grid {
+            let v = (Double(gy) + 0.5) / Double(grid) // 0 = top edge, 1 = bottom edge
+            let leftX = quad.topLeft.x + (quad.bottomLeft.x - quad.topLeft.x) * v
+            let leftY = quad.topLeft.y + (quad.bottomLeft.y - quad.topLeft.y) * v
+            let rightX = quad.topRight.x + (quad.bottomRight.x - quad.topRight.x) * v
+            let rightY = quad.topRight.y + (quad.bottomRight.y - quad.topRight.y) * v
+
+            for gx in 0..<grid {
+                let u = (Double(gx) + 0.5) / Double(grid)
+                let vx = leftX + (rightX - leftX) * u
+                let vy = leftY + (rightY - leftY) * u
+                let devPt = CoordinateMath.visionPortraitToCaptureDevicePoint(NormalizedPoint(x: vx, y: vy))
+                let px = min(width - 1, max(0, Int((devPt.x * Double(width - 1)).rounded())))
+                let py = min(height - 1, max(0, Int((devPt.y * Double(height - 1)).rounded())))
+                let lumaByte = buf[py * bytesPerRow + px * strideBytes]
+                raw.append(Float(lumaByte) / 255.0)
+            }
+        }
+        return LumaFingerprint(gridSize: grid, rawLuma01: raw)
     }
 
     // MARK: - AVCapturePhotoCaptureDelegate

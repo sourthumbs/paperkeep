@@ -143,28 +143,146 @@ public struct SignaturePlacement: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// Curated high-contrast signature ink swatch + canonical opaque sRGB `#RRGGBB` helpers.
+public struct SignatureInkSwatch: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let hex: String
+
+    public init(name: String, hex: String) {
+        self.id = hex
+        self.name = name
+        self.hex = hex
+    }
+
+    public static let curated: [SignatureInkSwatch] = [
+        SignatureInkSwatch(name: "Black", hex: "#161616"),
+        SignatureInkSwatch(name: "Royal Blue", hex: "#1646A0"),
+        SignatureInkSwatch(name: "Forest Green", hex: "#145C38"),
+        SignatureInkSwatch(name: "Crimson Red", hex: "#A21D32"),
+        SignatureInkSwatch(name: "Deep Purple", hex: "#59288C"),
+    ]
+
+    /// Parse `#RRGGBB` into normalized sRGB `(r, g, b)` channels (0...1). Defaults to archival black-navy `#161616`.
+    public static func parseSRGBHex(_ hex: String) -> (r: Double, g: Double, b: Double) {
+        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+        guard cleaned.count == 6, let val = UInt32(cleaned, radix: 16) else {
+            return (0.086, 0.086, 0.086)
+        }
+        let r = Double((val >> 16) & 0xFF) / 255.0
+        let g = Double((val >> 8) & 0xFF) / 255.0
+        let b = Double(val & 0xFF) / 255.0
+        return (r, g, b)
+    }
+
+    /// Quantize normalized sRGB channels (0...1) into canonical uppercase `#RRGGBB`.
+    public static func formatSRGBHex(r: Double, g: Double, b: Double) -> String {
+        let ri = Int((min(1.0, max(0.0, r)) * 255.0).rounded())
+        let gi = Int((min(1.0, max(0.0, g)) * 255.0).rounded())
+        let bi = Int((min(1.0, max(0.0, b)) * 255.0).rounded())
+        return String(format: "#%02X%02X%02X", ri, gi, bi)
+    }
+
+    /// True WCAG 2.1 linearized sRGB relative luminance against white paper; warns when contrast < 3.0:1.
+    public static func isLowContrastOnWhite(_ hex: String) -> Bool {
+        let c = parseSRGBHex(hex)
+        func linearize(_ v: Double) -> Double {
+            v <= 0.04045 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+        }
+        let lum = 0.2126 * linearize(c.r) + 0.7152 * linearize(c.g) + 0.0722 * linearize(c.b)
+        let ratio = (1.0 + 0.05) / (lum + 0.05)
+        return ratio < 3.0
+    }
+}
+
+/// Nondestructive per-page image adjustments (Exposure, Contrast, Shadows, Highlights, Sharpness, Warmth, Saturation).
+public struct PageAdjustments: Codable, Hashable, Sendable {
+    /// Exposure compensation in EV (`-2.0 ... +2.0`, neutral `0.0`).
+    public var exposureEV: Double
+    /// Contrast multiplier (`0.5 ... 1.8`, neutral `1.0`).
+    public var contrast: Double
+    /// Shadow lift (`0.0 ... 1.0`, neutral `0.0`).
+    public var shadowLift: Double
+    /// Highlight recovery (`0.0 ... 1.0`, neutral `0.0`).
+    public var highlightRecovery: Double
+    /// Luminance sharpening (`0.0 ... 1.0`, neutral `0.0`).
+    public var sharpness: Double
+    /// White-balance warmth shift (`-1.0` cool ... `+1.0` warm, neutral `0.0`).
+    public var warmth: Double
+    /// Color saturation (`0.0` grayscale ... `1.5` vivid, neutral `1.0`).
+    public var saturation: Double
+
+    public static let neutral = PageAdjustments()
+
+    public init(
+        exposureEV: Double = 0.0,
+        contrast: Double = 1.0,
+        shadowLift: Double = 0.0,
+        highlightRecovery: Double = 0.0,
+        sharpness: Double = 0.0,
+        warmth: Double = 0.0,
+        saturation: Double = 1.0
+    ) {
+        self.exposureEV = min(2.0, max(-2.0, exposureEV))
+        self.contrast = min(1.8, max(0.5, contrast))
+        self.shadowLift = min(1.0, max(0.0, shadowLift))
+        self.highlightRecovery = min(1.0, max(0.0, highlightRecovery))
+        self.sharpness = min(1.0, max(0.0, sharpness))
+        self.warmth = min(1.0, max(-1.0, warmth))
+        self.saturation = min(1.5, max(0.0, saturation))
+    }
+
+    public var isNeutral: Bool {
+        abs(exposureEV) < 0.005 &&
+        abs(contrast - 1.0) < 0.005 &&
+        shadowLift < 0.005 &&
+        highlightRecovery < 0.005 &&
+        sharpness < 0.005 &&
+        abs(warmth) < 0.005 &&
+        abs(saturation - 1.0) < 0.005
+    }
+}
+
 /// Nondestructive edit specification for a single scanned or imported page.
 public struct PageEdits: Codable, Hashable, Sendable {
     public var cropQuad: NormalizedQuad
     /// Clockwise quarter turns: 0, 90, 180, 270.
     public var rotationDegrees: Int
     public var enhancement: EnhancementPreset
+    public var adjustments: PageAdjustments
     public var signatures: [SignaturePlacement]
-    /// Increments whenever geometry (crop/rotation) or enhancement changes.
+    /// Increments whenever geometry (crop/rotation) or appearance (preset/adjustments) changes.
     public var processingRevision: Int
 
     public init(
         cropQuad: NormalizedQuad = .fullFrame,
         rotationDegrees: Int = 0,
         enhancement: EnhancementPreset = .auto,
+        adjustments: PageAdjustments = .neutral,
         signatures: [SignaturePlacement] = [],
         processingRevision: Int = 1
     ) {
         self.cropQuad = cropQuad
         self.rotationDegrees = ((rotationDegrees % 360) + 360) % 360
         self.enhancement = enhancement
+        self.adjustments = adjustments
         self.signatures = signatures
         self.processingRevision = processingRevision
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case cropQuad, rotationDegrees, enhancement, adjustments, signatures, processingRevision
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.cropQuad = try c.decodeIfPresent(NormalizedQuad.self, forKey: .cropQuad) ?? .fullFrame
+        let rawRot = try c.decodeIfPresent(Int.self, forKey: .rotationDegrees) ?? 0
+        self.rotationDegrees = ((rawRot % 360) + 360) % 360
+        self.enhancement = try c.decodeIfPresent(EnhancementPreset.self, forKey: .enhancement) ?? .auto
+        self.adjustments = try c.decodeIfPresent(PageAdjustments.self, forKey: .adjustments) ?? .neutral
+        self.signatures = try c.decodeIfPresent([SignaturePlacement].self, forKey: .signatures) ?? []
+        self.processingRevision = try c.decodeIfPresent(Int.self, forKey: .processingRevision) ?? 1
     }
 }
 

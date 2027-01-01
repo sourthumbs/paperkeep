@@ -270,7 +270,7 @@ public enum SearchablePDFEngine {
                 let pw = isLandscape ? max(fixed.width, fixed.height) : min(fixed.width, fixed.height)
                 let ph = isLandscape ? min(fixed.width, fixed.height) : max(fixed.width, fixed.height)
                 mediaBox = CGRect(x: 0, y: 0, width: pw, height: ph)
-                destRect = CoordinateMath.aspectFitRect(imageSize: CGSize(width: imgW, height: imgH), in: mediaBox, margin: 18.0)
+                destRect = CoordinateMath.aspectFitRect(imageSize: CGSize(width: imgW, height: imgH), in: mediaBox, margin: 10.0)
             } else {
                 // Fit-to-page at ~144-300pt proportional scale
                 let scale = 612.0 / max(imgW, 1.0)
@@ -411,10 +411,16 @@ public enum SearchablePDFEngine {
         context.saveGState()
         context.setLineCap(.round)
         context.setLineJoin(.round)
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         for sig in signatures {
             let box = CoordinateMath.visionToPDF(box: sig.placementRect, imageRect: imageRect)
             guard box.width > 2, box.height > 2 else { continue }
-            context.setStrokeColor(CGColor(red: 0.08, green: 0.13, blue: 0.22, alpha: 1.0))
+            let rgb = SignatureInkSwatch.parseSRGBHex(sig.inkHex)
+            if let strokeCG = CGColor(colorSpace: srgb, components: [CGFloat(rgb.r), CGFloat(rgb.g), CGFloat(rgb.b), 1.0]) {
+                context.setStrokeColor(strokeCG)
+            } else {
+                context.setStrokeColor(CGColor(red: CGFloat(rgb.r), green: CGFloat(rgb.g), blue: CGFloat(rgb.b), alpha: 1.0))
+            }
             context.setLineWidth(max(1.4, min(3.2, box.height * 0.045)))
             for stroke in sig.strokes where stroke.points.count >= 2 {
                 let first = stroke.points[0]

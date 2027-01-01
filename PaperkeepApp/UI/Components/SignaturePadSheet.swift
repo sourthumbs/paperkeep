@@ -1,14 +1,17 @@
 import PaperkeepCore
 import SwiftUI
+import UIKit
 
-/// Smooth handwritten signature canvas (works with finger or Apple Pencil, outputs resolution-independent vector strokes!).
+/// Smooth handwritten signature canvas (finger or Apple Pencil) with full multi-color sRGB vector inks,
+/// Stroke Undo, Clear, and contrast check on white paper even in Dark Mode.
 public struct SignaturePadSheet: View {
     public var onPlaceSignature: ([SignatureStroke], String) -> Void
     public var onCancel: () -> Void
 
     @State private var strokes: [[CGPoint]] = []
     @State private var activeStroke: [CGPoint] = []
-    @State private var inkHex: String = "#142033"
+    @State private var inkHex: String = SignatureInkSwatch.curated[0].hex
+    @State private var customColor: Color = Color(red: 0.086, green: 0.086, blue: 0.086)
     @State private var canvasSize: CGSize = CGSize(width: 320, height: 220)
 
     public init(
@@ -20,18 +23,18 @@ public struct SignaturePadSheet: View {
     }
 
     private var strokeColor: Color {
-        inkHex == "#1A4B9C"
-            ? Color(red: 0.10, green: 0.29, blue: 0.61)
-            : Color(red: 0.08, green: 0.12, blue: 0.20)
+        let rgb = SignatureInkSwatch.parseSRGBHex(inkHex)
+        return Color(.sRGB, red: rgb.r, green: rgb.g, blue: rgb.b, opacity: 1.0)
     }
 
     public var body: some View {
         NavigationStack {
-            VStack(spacing: 18) {
-                Text("Sign with your finger below")
+            VStack(spacing: 16) {
+                Text("Sign with your finger or Apple Pencil")
                     .font(.headline)
                     .foregroundStyle(PaperkeepTheme.inkSecondary)
 
+                // Always white paper preview even in Dark Mode so ink contrast is truthful!
                 GeometryReader { geo in
                     ZStack {
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -41,9 +44,8 @@ public struct SignaturePadSheet: View {
                                     .strokeBorder(PaperkeepTheme.hairline, lineWidth: 1.5)
                             )
 
-                        // Baseline guide
                         Rectangle()
-                            .fill(PaperkeepTheme.hairline)
+                            .fill(Color(white: 0.85))
                             .frame(height: 1)
                             .padding(.horizontal, 24)
                             .offset(y: geo.size.height * 0.22)
@@ -77,29 +79,57 @@ public struct SignaturePadSheet: View {
                             }
                     )
                 }
-                .frame(height: 240)
+                .frame(height: 230)
                 .padding(.horizontal, 20)
 
-                HStack(spacing: 14) {
-                    Button {
-                        inkHex = "#142033"
-                    } label: {
-                        Label("Black Ink", systemImage: inkHex == "#142033" ? "checkmark.circle.fill" : "circle")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .background(RoundedRectangle(cornerRadius: 12).fill(PaperkeepTheme.surface))
-                    }
-                    .foregroundStyle(PaperkeepTheme.inkPrimary)
+                // Curated High-Contrast Ink Swatches + Custom Color Picker
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Ink Color")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(PaperkeepTheme.inkSecondary)
 
-                    Button {
-                        inkHex = "#1A4B9C"
-                    } label: {
-                        Label("Blue Ink", systemImage: inkHex == "#1A4B9C" ? "checkmark.circle.fill" : "circle")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .background(RoundedRectangle(cornerRadius: 12).fill(PaperkeepTheme.surface))
+                    HStack(spacing: 12) {
+                        ForEach(SignatureInkSwatch.curated) { swatch in
+                            let selected = inkHex.uppercased() == swatch.hex.uppercased()
+                            let rgb = SignatureInkSwatch.parseSRGBHex(swatch.hex)
+                            Button {
+                                inkHex = swatch.hex
+                                customColor = Color(.sRGB, red: rgb.r, green: rgb.g, blue: rgb.b, opacity: 1.0)
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color(.sRGB, red: rgb.r, green: rgb.g, blue: rgb.b, opacity: 1.0))
+                                        .frame(width: 44, height: 44)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(selected ? PaperkeepTheme.warmGold : PaperkeepTheme.hairline, lineWidth: selected ? 3 : 1)
+                                        )
+                                    if selected {
+                                        Image(systemName: "checkmark")
+                                            .font(.callout.weight(.bold))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                            }
+                            .accessibilityLabel("\(swatch.name) ink\(selected ? ", selected" : "")")
+                        }
+
+                        Spacer(minLength: 4)
+
+                        ColorPicker("Custom Ink Color", selection: $customColor, supportsOpacity: false)
+                            .labelsHidden()
+                            .frame(width: 44, height: 44)
+                            .onChange(of: customColor) { _, next in
+                                inkHex = Self.quantizeToSRGBHex(next)
+                            }
+                            .accessibilityLabel("Choose custom ink color")
                     }
-                    .foregroundStyle(Color(red: 0.10, green: 0.29, blue: 0.61))
+
+                    if SignatureInkSwatch.isLowContrastOnWhite(inkHex) {
+                        Label("This light color may be hard to read on white paper.", systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(PaperkeepTheme.warmGold)
+                    }
                 }
                 .padding(.horizontal, 20)
 
@@ -151,7 +181,7 @@ public struct SignaturePadSheet: View {
 
                 Spacer()
             }
-            .padding(.top, 16)
+            .padding(.top, 14)
             .background(PaperkeepTheme.canvas.ignoresSafeArea())
             .navigationTitle("Sign Document")
             .navigationBarTitleDisplayMode(.inline)
@@ -176,5 +206,17 @@ public struct SignaturePadSheet: View {
             }
             return SignatureStroke(points: mapped)
         }
+    }
+
+    private static func quantizeToSRGBHex(_ color: Color) -> String {
+        let ui = UIColor(color)
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        if let converted = ui.cgColor.converted(to: srgb, intent: .defaultIntent, options: nil),
+           let comps = converted.components, comps.count >= 3 {
+            return SignatureInkSwatch.formatSRGBHex(r: Double(comps[0]), g: Double(comps[1]), b: Double(comps[2]))
+        }
+        var r: CGFloat = 0.086, g: CGFloat = 0.086, b: CGFloat = 0.086, a: CGFloat = 1
+        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return SignatureInkSwatch.formatSRGBHex(r: Double(r), g: Double(g), b: Double(b))
     }
 }

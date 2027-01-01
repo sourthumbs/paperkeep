@@ -12,6 +12,7 @@ public struct DocumentReviewView: View {
     @State private var currentPageIndex: Int = 0
     @State private var showingSendOptions = false
     @State private var showingEditSheet = false
+    @State private var showingAdjustmentsSheet = false
     @State private var showingCropSheet = false
     @State private var showingSignatureSheet = false
     @State private var showingOrganizerSheet = false
@@ -151,6 +152,19 @@ public struct DocumentReviewView: View {
                         Task { await store.updateCrop(docID: documentID, pageID: page.id, quad: newQuad) }
                     },
                     onCancel: { showingCropSheet = false }
+                )
+            }
+        }
+        .sheet(isPresented: $showingAdjustmentsSheet) {
+            if let page = currentPage {
+                PageAdjustmentsSheet(
+                    originalURL: store.repository.originalFileURL(docID: documentID, page: page),
+                    baseEdits: page.edits,
+                    onApply: { newAdjustments in
+                        showingAdjustmentsSheet = false
+                        Task { await store.updateAdjustments(docID: documentID, pageID: page.id, adjustments: newAdjustments) }
+                    },
+                    onCancel: { showingAdjustmentsSheet = false }
                 )
             }
         }
@@ -296,7 +310,7 @@ public struct DocumentReviewView: View {
                                 SignatureOverlayPreview(signatures: page.edits.signatures)
                             }
                         }
-                        .padding(10)
+                        .padding(4)
 
                         if store.processingPageIDs.contains(page.id) {
                             VStack {
@@ -612,6 +626,11 @@ public struct DocumentReviewView: View {
                         }
 
                         VStack(spacing: 10) {
+                            editActionButton(title: "Exposure, Contrast & Lighting", icon: "sun.max") {
+                                showingEditSheet = false
+                                showingAdjustmentsSheet = true
+                            }
+
                             editActionButton(title: "Rotate Right (90°)", icon: "rotate.right") {
                                 Task { await store.rotatePage(docID: documentID, pageID: page.id, clockwise: true) }
                             }
@@ -619,6 +638,11 @@ public struct DocumentReviewView: View {
                             editActionButton(title: "Adjust Corners & Crop", icon: "crop") {
                                 showingEditSheet = false
                                 showingCropSheet = true
+                            }
+
+                            editActionButton(title: "Trim Blank Margins", icon: "arrow.down.right.and.arrow.up.left") {
+                                showingEditSheet = false
+                                Task { await store.trimBlankMargins(docID: documentID, pageID: page.id) }
                             }
 
                             editActionButton(title: "Retake This Page", icon: "camera.rotate") {
@@ -824,6 +848,7 @@ private struct SignatureOverlayPreview: View {
                     box: sig.placementRect,
                     containerRect: CGRect(origin: .zero, size: geo.size)
                 )
+                let rgb = SignatureInkSwatch.parseSRGBHex(sig.inkHex)
                 Path { path in
                     for stroke in sig.strokes where stroke.points.count >= 2 {
                         let first = stroke.points[0]
@@ -839,8 +864,10 @@ private struct SignatureOverlayPreview: View {
                         }
                     }
                 }
-                .stroke(sig.inkHex == "#1A4B9C" ? Color(red: 0.10, green: 0.29, blue: 0.61) : Color(red: 0.08, green: 0.12, blue: 0.20),
-                        style: StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round))
+                .stroke(
+                    Color(.sRGB, red: rgb.r, green: rgb.g, blue: rgb.b, opacity: 1.0),
+                    style: StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round)
+                )
             }
         }
         .allowsHitTesting(false)
