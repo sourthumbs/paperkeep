@@ -429,6 +429,8 @@ public struct IncomingBackupRestoreSheet: View {
     @State private var password = ""
     @State private var passwordError: String?
     @State private var activePlan: RestorePlan?
+    @State private var verifyTask: Task<Void, Never>?
+    @State private var isDismissed = false
     @State private var progress: Double = 0
 
     public init(store: PaperkeepStore, sourceURL: URL, onDismiss: @escaping () -> Void) {
@@ -481,13 +483,18 @@ public struct IncomingBackupRestoreSheet: View {
                 await beginAcquisition()
             }
             .onDisappear {
-                // M8.1 P0.2: Never delete staged directory while a store-owned commit is in flight!
+                isDismissed = true
+                verifyTask?.cancel()
+                verifyTask = nil
+                // M8.1 P0.2 + M9.3 P0.4: Never delete staged directory while a store-owned commit is in flight,
+                // otherwise cancel & scrub all temporary acquisition/staging artifacts cleanly!
                 if !store.isCommittingRestore, let plan = activePlan {
                     store.cancelBackupRestore(plan)
                     activePlan = nil
                 }
                 if !store.isCommittingRestore, let localCopyURL {
                     try? FileManager.default.removeItem(at: localCopyURL)
+                    self.localCopyURL = nil
                 }
             }
         }
@@ -536,7 +543,8 @@ public struct IncomingBackupRestoreSheet: View {
             }
 
             Button {
-                Task { await verifyAndPlan(password: password) }
+                verifyTask?.cancel()
+                verifyTask = Task { await verifyAndPlan(password: password) }
             } label: {
                 Text("Unlock & Inspect Backup")
                     .font(.headline.weight(.bold))
@@ -660,6 +668,10 @@ public struct IncomingBackupRestoreSheet: View {
     private func beginAcquisition() async {
         do {
             let localCopy = try await store.acquireLocalCopyOfIncomingBackup(from: sourceURL)
+            if isDismissed || Task.isCancelled {
+                try? FileManager.default.removeItem(at: localCopy)
+                return
+            }
             localCopyURL = localCopy
             let info = try store.inspectBackupArchive(at: localCopy)
             if info.isEncrypted {
@@ -667,6 +679,8 @@ public struct IncomingBackupRestoreSheet: View {
             } else {
                 await verifyAndPlan(password: nil)
             }
+        } catch is CancellationError {
+            return
         } catch {
             phase = .failed(error.localizedDescription)
         }
@@ -681,8 +695,14 @@ public struct IncomingBackupRestoreSheet: View {
             let plan = try await store.stageBackupRestore(from: localCopyURL, password: password) { pct in
                 Task { @MainActor in self.progress = pct }
             }
+            if isDismissed || Task.isCancelled {
+                store.cancelBackupRestore(plan)
+                return
+            }
             activePlan = plan
             phase = .readyToConfirm(plan)
+        } catch is CancellationError {
+            return
         } catch let err as BackupContainerError where err == .incorrectPasswordOrTampered {
             if let info = try? store.inspectBackupArchive(at: localCopyURL), info.isEncrypted {
                 passwordError = "The password is incorrect, or this backup file is damaged."
@@ -712,9 +732,16 @@ public struct IncomingBackupRestoreSheet: View {
 
     private func cleanupAndDismiss() {
         guard !isCommittingPhase else { return }
+        isDismissed = true
+        verifyTask?.cancel()
+        verifyTask = nil
         if let plan = activePlan {
             store.cancelBackupRestore(plan)
             activePlan = nil
+        }
+        if let localCopyURL {
+            try? FileManager.default.removeItem(at: localCopyURL)
+            self.localCopyURL = nil
         }
         onDismiss()
     }

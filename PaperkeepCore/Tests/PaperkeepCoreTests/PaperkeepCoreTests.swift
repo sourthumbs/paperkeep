@@ -2198,6 +2198,30 @@ final class PaperkeepCoreTests: XCTestCase {
         XCTAssertTrue(finalB.isTrashed, "Unresolved Scan B should finish trashing during recovery.")
         XCTAssertFalse(finalC.isTrashed)
         XCTAssertFalse(FileManager.default.fileExists(atPath: rebooted.batchTrashJournalURL.path))
+
+        // 6. M9.3 P1: Actor-isolated `applyAutoCropIfCurrent` preserves live Trash state & lifecycle revision!
+        let jpeg = try renderSyntheticDocumentJPEG(labels: ["AutoCrop Trash Safety"].map { ($0, CGPoint(x: 0.12, y: 0.8), 40) })
+        let (docWithPage, page) = try await rebooted.appendCapturedPage(to: docC.id, originalData: jpeg)
+        let trashedC = try await rebooted.moveDocumentToTrash(id: docWithPage.id)
+        let gen = await rebooted.libraryGeneration
+        let quad = NormalizedQuad(
+            topLeft: NormalizedPoint(x: 0.1, y: 0.9),
+            topRight: NormalizedPoint(x: 0.9, y: 0.9),
+            bottomRight: NormalizedPoint(x: 0.9, y: 0.1),
+            bottomLeft: NormalizedPoint(x: 0.1, y: 0.1)
+        )
+        let applied = try await rebooted.applyAutoCropIfCurrent(
+            docID: docWithPage.id,
+            pageID: page.id,
+            expectedRevision: page.edits.processingRevision,
+            expectedGeneration: gen,
+            cropQuad: quad
+        )
+        XCTAssertEqual(applied?.applied, true)
+        let reloadedC = try await rebooted.loadDocument(id: docWithPage.id)
+        XCTAssertTrue(reloadedC.isTrashed, "M9.3 P1: Auto-crop commit must preserve live trashedAt!")
+        XCTAssertEqual(reloadedC.trashTransactionID, trashedC.trashTransactionID)
+        XCTAssertEqual(reloadedC.trashLifecycleRevision, trashedC.trashLifecycleRevision)
     }
 
     private func currentPhysicalFootprintMiB() -> Double {

@@ -569,4 +569,114 @@ final class PaperkeepAppTests: XCTestCase {
         try? FileManager.default.removeItem(at: storeB.repository.resetMarkerURL)
         storeB.cancelBackupRestore(stagedPlan)
     }
+
+    // MARK: - 8. M9.3 Red Team Gate: Incoming Backup Acquisition & Staging vs Reset Lifecycle
+
+    @MainActor
+    func testResetWhileIncomingBackupAcquisitionIsSuspended() async throws {
+        let (storeA, tmpDirA) = try makeTempStore()
+        let (storeB, tmpDirB) = try makeTempStore()
+        defer {
+            try? FileManager.default.removeItem(at: tmpDirA)
+            try? FileManager.default.removeItem(at: tmpDirB)
+        }
+        await storeA.bootstrap()
+        await storeB.bootstrap()
+
+        let docA = try await storeA.createDocument(title: "Cloud Transfer Scan")
+        _ = try await storeA.appendCapturedPage(to: docA.id, jpegData: renderTestReceiptJPEG(), autoDetectStillQuad: false)
+        let backup = try await storeA.createBackupArchive(password: nil)
+
+        // Suspend incoming backup acquisition cleanly to simulate slow cloud provider download
+        storeB.debugIncomingAcquireDelayNanoseconds = 600_000_000
+        let acquireTask = Task { @MainActor in
+            try await storeB.acquireLocalCopyOfIncomingBackup(from: backup.fileURL)
+        }
+
+        // Wait until acquisition is registered as active on the store
+        let waitDeadline = Date().addingTimeInterval(2.0)
+        while !storeB.isAcquiringIncomingBackup && Date() < waitDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(storeB.isAcquiringIncomingBackup, "Incoming acquisition must be tracked by store!")
+
+        // Attempting Delete All Data while incoming acquisition is suspended MUST be blocked!
+        do {
+            try await storeB.resetAllLocalData()
+            XCTFail("M9.3 P0.4: Reset MUST block while incoming backup acquisition is in flight!")
+        } catch let err as RepositoryError {
+            if case .blockedByActiveOperation = err { /* expected */ } else { XCTFail("Unexpected error: \(err)") }
+        }
+
+        // Cancel the suspended acquisition (e.g., sheet closed) -> reset now succeeds and leaves ZERO incoming temp files!
+        acquireTask.cancel()
+        _ = try? await acquireTask.value
+        storeB.debugIncomingAcquireDelayNanoseconds = 0
+        XCTAssertFalse(storeB.isAcquiringIncomingBackup)
+
+        try await storeB.resetAllLocalData()
+        let incomingRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PaperkeepIncomingBackups", isDirectory: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: incomingRoot.path), "M9.3 P0.4: Zero incoming backup temp artifacts may survive reset!")
+    }
+
+    @MainActor
+    func testDismissDuringRestoreStagingThenResetLeavesNoArtifacts() async throws {
+        let (storeA, tmpDirA) = try makeTempStore()
+        let (storeB, tmpDirB) = try makeTempStore()
+        defer {
+            try? FileManager.default.removeItem(at: tmpDirA)
+            try? FileManager.default.removeItem(at: tmpDirB)
+        }
+        await storeA.bootstrap()
+        await storeB.bootstrap()
+
+        let docA = try await storeA.createDocument(title: "Staged Restore Scan")
+        _ = try await storeA.appendCapturedPage(to: docA.id, jpegData: renderTestReceiptJPEG(), autoDetectStillQuad: false)
+        let backup = try await storeA.createBackupArchive(password: nil)
+        let localCopy = try await storeB.acquireLocalCopyOfIncomingBackup(from: backup.fileURL)
+
+        // Hold staging open after extracting payload to simulate user dismissing sheet mid-verification!
+        storeB.debugRestoreStageDelayNanoseconds = 600_000_000
+        let stageTask = Task { @MainActor in
+            try await storeB.stageBackupRestore(from: localCopy, password: nil)
+        }
+
+        let waitDeadline = Date().addingTimeInterval(2.0)
+        while !storeB.isStagingRestore && Date() < waitDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(storeB.isStagingRestore, "Restore staging must be tracked by store!")
+
+        // Reset MUST block while restore staging is actively running!
+        do {
+            try await storeB.resetAllLocalData()
+            XCTFail("M9.3 P0.4: Reset MUST block while restore staging is in flight!")
+        } catch let err as RepositoryError {
+            if case .blockedByActiveOperation = err { /* expected */ } else { XCTFail("Unexpected error: \(err)") }
+        }
+
+        // Simulate user closing the sheet mid-staging -> cancels task AND scrubs staged directory automatically!
+        stageTask.cancel()
+        do {
+            _ = try await stageTask.value
+            XCTFail("Cancelled restore staging must throw CancellationError!")
+        } catch is CancellationError {
+            // Expected!
+        }
+        storeB.debugRestoreStageDelayNanoseconds = 0
+        XCTAssertFalse(storeB.isStagingRestore)
+
+        // Verify zero staged restore directories remain even BEFORE reset, AND after reset zero artifacts exist!
+        let stagingPath = await storeB.repository.restoreStagingURL.path
+        let remainingStaged = (try? FileManager.default.contentsOfDirectory(atPath: stagingPath)) ?? []
+        XCTAssertTrue(remainingStaged.isEmpty, "M9.3 P0.4: Cancelled restore staging must clean its staged directory immediately!")
+
+        try await storeB.resetAllLocalData()
+        let postResetStaged = (try? FileManager.default.contentsOfDirectory(atPath: stagingPath)) ?? []
+        XCTAssertTrue(postResetStaged.isEmpty)
+        let incomingRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PaperkeepIncomingBackups", isDirectory: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: incomingRoot.path))
+    }
 }

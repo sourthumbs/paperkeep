@@ -53,6 +53,8 @@ public final class PaperkeepStore {
     public private(set) var processingPageIDs: Set<UUID> = []
     public private(set) var isExporting: Bool = false
     public private(set) var isCreatingBackup: Bool = false
+    public private(set) var isAcquiringIncomingBackup: Bool = false
+    public private(set) var isStagingRestore: Bool = false
     public private(set) var isCommittingRestore: Bool = false
     public private(set) var isResettingAllData: Bool = false
     public private(set) var uiResetGeneration: Int = 0
@@ -84,7 +86,13 @@ public final class PaperkeepStore {
     private var activeProcessingLoopID: UUID?
     private var delayedIncomingURLTask: Task<Void, Never>?
     private var activeImportSessionIDs: Set<UUID> = []
+    private var activeIncomingAcquisitionTasks: [UUID: Task<URL, Error>] = [:]
+    private var activeRestoreStagingTasks: [UUID: Task<RestorePlan, Error>] = [:]
     private var isProcessingLoopActive = false
+
+    // Deterministic internal hooks used strictly by M9.3 unit tests (`@testable import`).
+    internal var debugIncomingAcquireDelayNanoseconds: UInt64 = 0
+    internal var debugRestoreStageDelayNanoseconds: UInt64 = 0
 
     private static let autoCaptureKey = "paperkeep.pref.autoCapture"
     private static let voiceGuidanceKey = "paperkeep.pref.voiceGuidance"
@@ -1094,10 +1102,16 @@ public final class PaperkeepStore {
         isResettingAllData = value
     }
 
-    /// Returns a plain-English reason if an active export, backup, restore, or lease currently blocks full reset.
+    /// Returns a plain-English reason if an active export, backup, incoming acquisition, restore staging/commit, or lease currently blocks full reset.
     public func activeResetBlockerDescription() async -> String? {
         if isCommittingRestore {
             return "Paperkeep is finishing a backup restore. Please wait until it finishes before deleting your data."
+        }
+        if isAcquiringIncomingBackup || !activeIncomingAcquisitionTasks.isEmpty {
+            return "Paperkeep is reading an incoming backup file. Please wait until it finishes before deleting your data."
+        }
+        if isStagingRestore || !activeRestoreStagingTasks.isEmpty {
+            return "Paperkeep is verifying a backup file. Please wait until it finishes before deleting your data."
         }
         if isCreatingBackup {
             return "Paperkeep is finishing a backup. Please wait until it finishes before deleting your data."
@@ -1314,9 +1328,23 @@ public final class PaperkeepStore {
     }
 
     /// Safely copies an incoming Files / AirDrop / cloud provider `.paperkeep` archive into protected local staging
-    /// OFF the main actor (M8.1 P1.4) so large or remote cloud-provider downloads never stall the UI!
+    /// OFF the main actor (M8.1 P1.4 + M9.3 P0.4) as a store-tracked, generation-bound, reset-exclusive operation!
+    /// Cancelling the caller or resetting the library automatically scrubs the temporary copy with zero leftover artifacts.
     public func acquireLocalCopyOfIncomingBackup(from sourceURL: URL) async throws -> URL {
-        try await Task.detached(priority: .userInitiated) {
+        guard !isResettingAllData else {
+            throw RepositoryError.blockedByActiveOperation("Paperkeep is resetting local data. Please wait a moment.")
+        }
+        let originatingGeneration = await repository.libraryGeneration
+        let delayNS = debugIncomingAcquireDelayNanoseconds
+        let opID = UUID()
+
+        let task = Task.detached(priority: .userInitiated) { () throws -> URL in
+            try Task.checkCancellation()
+            if delayNS > 0 {
+                try await Task.sleep(nanoseconds: delayNS)
+            }
+            try Task.checkCancellation()
+
             let accessed = sourceURL.startAccessingSecurityScopedResource()
             defer {
                 if accessed { sourceURL.stopAccessingSecurityScopedResource() }
@@ -1345,16 +1373,48 @@ public final class PaperkeepStore {
                     copyError = error
                 }
             }
-            if let coordError { throw coordError }
-            if let copyError { throw copyError }
+            if let coordError {
+                try? fm.removeItem(at: localCopy)
+                throw coordError
+            }
+            if let copyError {
+                try? fm.removeItem(at: localCopy)
+                throw copyError
+            }
+            if Task.isCancelled {
+                try? fm.removeItem(at: localCopy)
+                throw CancellationError()
+            }
             return localCopy
-        }.value
+        }
+
+        activeIncomingAcquisitionTasks[opID] = task
+        isAcquiringIncomingBackup = true
+        defer {
+            activeIncomingAcquisitionTasks.removeValue(forKey: opID)
+            isAcquiringIncomingBackup = !activeIncomingAcquisitionTasks.isEmpty
+        }
+
+        let localCopy = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+
+        let currentGen = await repository.libraryGeneration
+        if Task.isCancelled || isResettingAllData || currentGen != originatingGeneration {
+            try? FileManager.default.removeItem(at: localCopy)
+            throw Task.isCancelled ? CancellationError() : RepositoryError.staleLibraryGeneration
+        }
+        return localCopy
     }
 
     public func inspectBackupArchive(at localURL: URL) throws -> BackupInspectionInfo {
         try VaultBackupEngine.inspectBackup(at: localURL)
     }
 
+    /// Store-tracked, generation-bound, cancellation-safe restore staging (M9.3 P0.4).
+    /// Blocks reset while active and automatically scrubs any staged payload if cancelled, dismissed, or invalidated by reset!
     public func stageBackupRestore(
         from localURL: URL,
         password: String?,
@@ -1363,15 +1423,53 @@ public final class PaperkeepStore {
         guard !isResettingAllData else {
             throw RepositoryError.blockedByActiveOperation("Paperkeep is resetting local data. Please wait a moment.")
         }
+        let originatingGeneration = await repository.libraryGeneration
+        let delayNS = debugRestoreStageDelayNanoseconds
         let repo = repository
-        return try await Task.detached(priority: .userInitiated) {
-            try await VaultBackupEngine.stageAndPlanRestore(
+        let opID = UUID()
+
+        let task = Task.detached(priority: .userInitiated) { () throws -> RestorePlan in
+            try Task.checkCancellation()
+            let plan = try await VaultBackupEngine.stageAndPlanRestore(
                 archiveURL: localURL,
                 password: password,
                 repository: repo,
                 onProgress: onProgress
             )
-        }.value
+            if delayNS > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: delayNS)
+                } catch {
+                    VaultBackupEngine.cancelRestorePlan(plan)
+                    throw error
+                }
+            }
+            if Task.isCancelled {
+                VaultBackupEngine.cancelRestorePlan(plan)
+                throw CancellationError()
+            }
+            return plan
+        }
+
+        activeRestoreStagingTasks[opID] = task
+        isStagingRestore = true
+        defer {
+            activeRestoreStagingTasks.removeValue(forKey: opID)
+            isStagingRestore = !activeRestoreStagingTasks.isEmpty
+        }
+
+        let plan = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+
+        let currentGen = await repository.libraryGeneration
+        if Task.isCancelled || isResettingAllData || currentGen != originatingGeneration {
+            VaultBackupEngine.cancelRestorePlan(plan)
+            throw Task.isCancelled ? CancellationError() : RepositoryError.staleLibraryGeneration
+        }
+        return plan
     }
 
     public func commitBackupRestore(
@@ -1553,7 +1651,8 @@ public final class PaperkeepStore {
         }
         let origURL = repository.originalFileURL(docID: docID, page: page)
 
-        // P0.1: Run document segmentation directly on the actual upright captured still photo!
+        // P0.1 + M9.3 P1: Run document segmentation directly on the actual upright captured still photo,
+        // then commit via actor-isolated, revision-checked `applyAutoCropIfCurrent` so live `trashedAt` / rename state is NEVER clobbered!
         if autoDetectQuad && page.edits.cropQuad == .fullFrame {
             let initialRev = page.edits.processingRevision
             let stillQuad = await Task.detached(priority: .userInitiated) {
@@ -1561,13 +1660,15 @@ public final class PaperkeepStore {
             }.value
             guard !Task.isCancelled, await repository.libraryGeneration == originatingGeneration else { return }
             if let stillQuad,
-               var latestDoc = try? await repository.loadDocument(id: docID),
-               let idx = latestDoc.pages.firstIndex(where: { $0.id == pageID }),
-               latestDoc.pages[idx].edits.processingRevision == initialRev {
-                _ = DocumentMutationEngine.updateCrop(in: &latestDoc, pageID: pageID, cropQuad: stillQuad)
-                try? await repository.updateExistingDocument(latestDoc, expectedGeneration: originatingGeneration)
-                doc = latestDoc
-                page = latestDoc.pages[idx]
+               let applied = try? await repository.applyAutoCropIfCurrent(
+                docID: docID,
+                pageID: pageID,
+                expectedRevision: initialRev,
+                expectedGeneration: originatingGeneration,
+                cropQuad: stillQuad
+               ) {
+                doc = applied.document
+                page = applied.page
             }
         }
 

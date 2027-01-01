@@ -750,6 +750,31 @@ public actor DocumentRepository {
         return changed
     }
 
+    /// Actor-isolated, revision- and generation-checked automatic still-photo crop application (M9.3 P1):
+    /// Mutates live on-disk manifest INSIDE the repository actor so an intervening Trash / Restore / Rename
+    /// can NEVER be overwritten by a stale pre-await document snapshot!
+    @discardableResult
+    public func applyAutoCropIfCurrent(
+        docID: UUID,
+        pageID: UUID,
+        expectedRevision: Int,
+        expectedGeneration: UUID,
+        cropQuad: NormalizedQuad
+    ) throws -> (document: ScanDocument, page: ScannedPage, applied: Bool)? {
+        try ensureNotResetting(expectedGeneration: expectedGeneration)
+        guard var doc = try? loadDocument(id: docID),
+              let idx = doc.pages.firstIndex(where: { $0.id == pageID }) else {
+            return nil
+        }
+        guard doc.pages[idx].edits.processingRevision == expectedRevision,
+              doc.pages[idx].edits.cropQuad == .fullFrame else {
+            return (doc, doc.pages[idx], false)
+        }
+        _ = DocumentMutationEngine.updateCrop(in: &doc, pageID: pageID, cropQuad: cropQuad)
+        try updateExistingDocument(doc, expectedGeneration: expectedGeneration)
+        return (doc, doc.pages[idx], true)
+    }
+
     public func createDocument(
         title: String = "New Scan",
         kind: DocumentKind = .document,
