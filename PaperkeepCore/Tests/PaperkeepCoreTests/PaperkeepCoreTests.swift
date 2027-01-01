@@ -851,6 +851,193 @@ final class PaperkeepCoreTests: XCTestCase {
         XCTAssertEqual(res.pageCount, 1)
     }
 
+    // MARK: - 12. M6 Red Team: Structured Layout Reconstruction (Headings, Lists, Tables, 2-Columns, Hyphenation) & OOXML .docx Security
+
+    func testM6StructuredLayoutHeadingsListsTablesTwoColumnsAndHyphenation() {
+        // 1. Hyphenation de-wrapping vs genuine hyphenated codes
+        XCTAssertEqual(DocumentLayoutEngine.joinLinesRepairingHyphenation("important docu-", "ment section"), "important document section")
+        XCTAssertEqual(DocumentLayoutEngine.joinLinesRepairingHyphenation("Tested for COVID-", "19 vaccine"), "Tested for COVID- 19 vaccine")
+        XCTAssertEqual(DocumentLayoutEngine.joinLinesRepairingHyphenation("Order REF-", "4281"), "Order REF- 4281")
+
+        // 2. Single-column document with H1, paragraph with hyphen wrap, bullet + numbered lists, table with empty cell, and low-confidence warning!
+        let rec = OCRPageRecord(
+            processingRevision: 1,
+            lines: [
+                OCRLineRecord(text: "Annual Wellness Summary", box: NormalizedRect(x: 0.18, y: 0.90, width: 0.64, height: 0.048), confidence: 0.99),
+                OCRLineRecord(text: "Your blood pressure and labora-", box: NormalizedRect(x: 0.08, y: 0.82, width: 0.78, height: 0.022), confidence: 0.97),
+                OCRLineRecord(text: "tory results look healthy today.", box: NormalizedRect(x: 0.08, y: 0.79, width: 0.74, height: 0.022), confidence: 0.96),
+                OCRLineRecord(text: "• Take Vitamin D3 daily", box: NormalizedRect(x: 0.10, y: 0.71, width: 0.55, height: 0.022), confidence: 0.95),
+                OCRLineRecord(text: "1. Schedule 6-month follow-up", box: NormalizedRect(x: 0.10, y: 0.67, width: 0.60, height: 0.022), confidence: 0.94, words: [
+                    OCRWordBox(text: "follow-up", box: NormalizedRect(x: 0.45, y: 0.67, width: 0.18, height: 0.022), confidence: 0.58)
+                ]),
+                // Aligned 3-column table with an empty middle cell in row 2
+                OCRLineRecord(text: "Test", box: NormalizedRect(x: 0.08, y: 0.56, width: 0.14, height: 0.022), confidence: 0.99),
+                OCRLineRecord(text: "Result", box: NormalizedRect(x: 0.42, y: 0.56, width: 0.16, height: 0.022), confidence: 0.99),
+                OCRLineRecord(text: "Range", box: NormalizedRect(x: 0.72, y: 0.56, width: 0.16, height: 0.022), confidence: 0.99),
+                OCRLineRecord(text: "Glucose", box: NormalizedRect(x: 0.08, y: 0.51, width: 0.16, height: 0.022), confidence: 0.98),
+                OCRLineRecord(text: "92 mg/dL", box: NormalizedRect(x: 0.42, y: 0.51, width: 0.18, height: 0.022), confidence: 0.98),
+                OCRLineRecord(text: "70-99", box: NormalizedRect(x: 0.72, y: 0.51, width: 0.14, height: 0.022), confidence: 0.98),
+                OCRLineRecord(text: "Notes", box: NormalizedRect(x: 0.08, y: 0.46, width: 0.14, height: 0.022), confidence: 0.97),
+                OCRLineRecord(text: "Normal", box: NormalizedRect(x: 0.72, y: 0.46, width: 0.15, height: 0.022), confidence: 0.97),
+            ]
+        )
+
+        let structured = DocumentLayoutEngine.reconstruct(title: "Wellness Summary", pageRecords: [(UUID(), rec)])
+        XCTAssertEqual(structured.pages.count, 1)
+        let blocks = structured.pages[0].blocks
+
+        // Heading 1
+        if case .heading(_, let level, let txt, _, _) = blocks[0] {
+            XCTAssertEqual(level, 1)
+            XCTAssertEqual(txt, "Annual Wellness Summary")
+        } else { XCTFail("Expected H1 heading first, got: \(blocks[0])") }
+
+        // De-hyphenated flowing paragraph
+        if case .paragraph(_, let txt, _, _) = blocks[1] {
+            XCTAssertTrue(txt.contains("laboratory results"), "Expected de-hyphenated paragraph, got: \(txt)")
+        } else { XCTFail("Expected paragraph second, got: \(blocks[1])") }
+
+        // Bullet + Ordered List
+        if case .listItem(_, .bullet, let txt, _) = blocks[2] {
+            XCTAssertEqual(txt, "Take Vitamin D3 daily")
+        } else { XCTFail("Expected bullet list item, got: \(blocks[2])") }
+        if case .listItem(_, .ordered, let txt, _) = blocks[3] {
+            XCTAssertEqual(txt, "Schedule 6-month follow-up")
+        } else { XCTFail("Expected ordered list item, got: \(blocks[3])") }
+
+        // Table with header row & preserved empty cell!
+        if case .table(_, let rows, let hasHeader, _) = blocks[4] {
+            XCTAssertTrue(hasHeader)
+            XCTAssertEqual(rows.count, 3)
+            XCTAssertEqual(rows[0], ["Test", "Result", "Range"])
+            XCTAssertEqual(rows[1], ["Glucose", "92 mg/dL", "70-99"])
+            XCTAssertEqual(rows[2], ["Notes", "", "Normal"])
+        } else { XCTFail("Expected 3x3 table block, got: \(blocks[4])") }
+
+        // Low-confidence warning recalled!
+        XCTAssertEqual(structured.warnings.count, 1)
+        XCTAssertEqual(structured.warnings[0].wordText, "follow-up")
+
+        // 3. Two-column reading order (full-width banner -> left col top-to-bottom -> right col top-to-bottom!)
+        let twoColRec = OCRPageRecord(
+            processingRevision: 1,
+            lines: [
+                OCRLineRecord(text: "NEWSLETTER EDITION", box: NormalizedRect(x: 0.12, y: 0.90, width: 0.76, height: 0.045), confidence: 0.99),
+                OCRLineRecord(text: "Left column first line of text", box: NormalizedRect(x: 0.06, y: 0.80, width: 0.40, height: 0.020), confidence: 0.98),
+                OCRLineRecord(text: "Right column first line of text", box: NormalizedRect(x: 0.54, y: 0.80, width: 0.40, height: 0.020), confidence: 0.98),
+                OCRLineRecord(text: "Left column second line here.", box: NormalizedRect(x: 0.06, y: 0.77, width: 0.40, height: 0.020), confidence: 0.98),
+                OCRLineRecord(text: "Right column second line here.", box: NormalizedRect(x: 0.54, y: 0.77, width: 0.40, height: 0.020), confidence: 0.98),
+                OCRLineRecord(text: "Left column third line content", box: NormalizedRect(x: 0.06, y: 0.70, width: 0.40, height: 0.020), confidence: 0.98),
+                OCRLineRecord(text: "Right column third line content", box: NormalizedRect(x: 0.54, y: 0.70, width: 0.40, height: 0.020), confidence: 0.98),
+                OCRLineRecord(text: "Left column fourth line ends.", box: NormalizedRect(x: 0.06, y: 0.67, width: 0.40, height: 0.020), confidence: 0.98),
+                OCRLineRecord(text: "Right column fourth line ends.", box: NormalizedRect(x: 0.54, y: 0.67, width: 0.40, height: 0.020), confidence: 0.98),
+            ]
+        )
+        let twoColDoc = DocumentLayoutEngine.reconstruct(title: "Two Column", pageRecords: [(UUID(), twoColRec)])
+        let flatText = twoColDoc.plainTextSummary
+        let leftPos = flatText.range(of: "Left column fourth")?.lowerBound
+        let rightPos = flatText.range(of: "Right column first")?.lowerBound
+        XCTAssertNotNil(leftPos)
+        XCTAssertNotNil(rightPos)
+        XCTAssertLessThan(leftPos!, rightPos!, "Entire left column must read BEFORE right column starts!")
+    }
+
+    func testM6WordDOCXExportXMLSecurityZIPPathGuardAndCropPrivacy() async throws {
+        // 1. StoredZIPWriter rejects path traversal, absolute paths, and duplicates
+        XCTAssertThrowsError(try StoredZIPWriter.buildArchiveData(entries: [
+            StoredZIPWriter.Entry(path: "../evil.xml", data: Data("x".utf8))
+        ]))
+        XCTAssertThrowsError(try StoredZIPWriter.buildArchiveData(entries: [
+            StoredZIPWriter.Entry(path: "/etc/passwd", data: Data("x".utf8))
+        ]))
+        XCTAssertThrowsError(try StoredZIPWriter.buildArchiveData(entries: [
+            StoredZIPWriter.Entry(path: "a.xml", data: Data("1".utf8)),
+            StoredZIPWriter.Entry(path: "a.xml", data: Data("2".utf8)),
+        ]))
+
+        // 2. Hostile XML characters + control chars + accented Unicode roundtrip cleanly into valid XML!
+        let (repo, tmpDir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let hostileDoc = StructuredDocument(
+            title: "Café & <Contract> \"2027\"",
+            pages: [
+                StructuredPage(pageNumber: 1, blocks: [
+                    .heading(level: 1, text: "Section 1: A & B < C", alignment: .center),
+                    .paragraph(text: "Quoted \"text\" & 'apostrophes' + control\u{0007}char + résumé naïve"),
+                    .listItem(kind: .bullet, text: "First bullet item"),
+                    // M6.1 P0.2: Non-consecutive legal clauses MUST preserve literal "7." and "10." (NEVER renumber to 1., 2.!)
+                    .listItem(kind: .ordered(marker: "7."), text: "Termination clause"),
+                    .listItem(kind: .ordered(marker: "10."), text: "Governing law"),
+                    // M6.1 P0.1: Medication schedule preserving empty middle cells accurately!
+                    .table(rows: [
+                        ["Medication", "Morning", "Noon", "Evening"],
+                        ["Aspirin", "1", "", "1"],
+                        ["Metformin", "", "2", ""],
+                    ], hasHeaderRow: true),
+                ]),
+                StructuredPage(pageNumber: 2, blocks: [
+                    .paragraph(text: "Second page content after page break.")
+                ]),
+            ]
+        )
+
+        let docxURL = tmpDir.appendingPathComponent("hostile_test.docx")
+        let res = try WordDocumentExporter.exportDOCX(structuredDocument: hostileDoc, destinationURL: docxURL)
+        XCTAssertEqual(res.pageCount, 2)
+        XCTAssertEqual(res.blockCount, 7)
+        XCTAssertGreaterThan(res.fileSizeBytes, 1500)
+
+        // Optional independent python-docx interop hook when running CI/Red-Team interop verifier
+        if let interopOut = ProcessInfo.processInfo.environment["PAPERKEEP_INTEROP_DOCX_PATH"], !interopOut.isEmpty {
+            let target = URL(fileURLWithPath: interopOut)
+            try? FileManager.default.removeItem(at: target)
+            try FileManager.default.copyItem(at: docxURL, to: target)
+        }
+
+        // Verify valid PKZIP magic bytes (`PK\x03\x04`), strict XML 1.0 escaping, control-char stripping & literal legal clauses!
+        let rawBytes = try Data(contentsOf: docxURL)
+        XCTAssertEqual(Array(rawBytes.prefix(4)), [0x50, 0x4B, 0x03, 0x04])
+        let ascii = String(decoding: rawBytes, as: UTF8.self)
+        XCTAssertTrue(ascii.contains("word/document.xml"))
+        XCTAssertTrue(ascii.contains("word/styles.xml"))
+        XCTAssertTrue(ascii.contains("word/numbering.xml"))
+        XCTAssertTrue(ascii.contains("&amp;"))
+        XCTAssertTrue(ascii.contains("&lt;"))
+        XCTAssertTrue(ascii.contains("controlchar"), "Illegal XML 1.0 control char MUST be stripped inside XML payload!")
+        XCTAssertTrue(ascii.contains("7. "), "M6.1 P0.2: Legal clause 7. must be preserved literally!")
+        XCTAssertTrue(ascii.contains("10. "), "M6.1 P0.2: Legal clause 10. must be preserved literally!")
+        XCTAssertEqual(WordDocumentExporter.xmlEscape("control\u{0007}char"), "controlchar")
+
+        // 3. Privacy gate: cropped-out secret MUST NEVER appear in exported .docx!
+        let jpeg = try renderSyntheticDocumentJPEG(labels: [
+            ("PUBLIC SUMMARY", CGPoint(x: 0.1, y: 0.85), 48),
+            ("SECRET SSN 5550099", CGPoint(x: 0.1, y: 0.20), 48),
+        ])
+        var scanDoc = try await repo.createDocument(title: "Privacy Word Check")
+        let (d1, page) = try await repo.appendCapturedPage(to: scanDoc.id, originalData: jpeg)
+        scanDoc = d1
+        XCTAssertTrue(DocumentMutationEngine.updateCrop(in: &scanDoc, pageID: page.id, cropQuad: NormalizedQuad(
+            topLeft: NormalizedPoint(x: 0, y: 1),
+            topRight: NormalizedPoint(x: 1, y: 1),
+            bottomRight: NormalizedPoint(x: 1, y: 0.52),
+            bottomLeft: NormalizedPoint(x: 0, y: 0.52)
+        )))
+        try await repo.saveManifest(scanDoc)
+        let proc = try ImageProcessingEngine.processPage(originalURL: repo.originalFileURL(docID: scanDoc.id, page: scanDoc.pages[0]), edits: scanDoc.pages[0].edits)
+        _ = try await repo.saveProcessedAssets(
+            docID: scanDoc.id, pageID: page.id, expectedRevision: scanDoc.pages[0].edits.processingRevision,
+            processedData: proc.jpegData, thumbnailData: proc.thumbnailData,
+            pixelWidth: proc.pixelWidth, pixelHeight: proc.pixelHeight
+        )
+        let built = try await WordDocumentExporter.buildStructuredDocument(documentID: scanDoc.id, repository: repo)
+        let privDocx = tmpDir.appendingPathComponent("privacy_check.docx")
+        _ = try WordDocumentExporter.exportDOCX(structuredDocument: built, destinationURL: privDocx)
+        let privRaw = String(decoding: try Data(contentsOf: privDocx), as: UTF8.self).uppercased()
+        XCTAssertTrue(privRaw.contains("PUBLIC"))
+        XCTAssertFalse(privRaw.contains("5550099"), "CRITICAL M6 PRIVACY LEAK: cropped-out text leaked into .docx!")
+    }
+
     private func currentPhysicalFootprintMiB() -> Double {
         Self.samplePhysicalFootprintMiB()
     }

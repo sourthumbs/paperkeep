@@ -16,6 +16,7 @@ public struct DocumentReviewView: View {
     @State private var showingCropSheet = false
     @State private var showingSignatureSheet = false
     @State private var showingOrganizerSheet = false
+    @State private var showingWordExportSheet = false
     @State private var showingAddPageCamera = false
     @State private var retakeTargetPageID: UUID?
     @State private var showingRenameAlert = false
@@ -85,6 +86,12 @@ public struct DocumentReviewView: View {
 
                 Menu {
                     Button {
+                        showingWordExportSheet = true
+                    } label: {
+                        Label("Export to Word / Pages (.docx)", systemImage: "doc.richtext")
+                    }
+
+                    Button {
                         Task { await openExtractedText() }
                     } label: {
                         Label("Copy Words from Scan", systemImage: "doc.on.doc")
@@ -132,7 +139,7 @@ public struct DocumentReviewView: View {
         }
         .sheet(isPresented: $showingSendOptions) {
             sendAndPrintSheet
-                .presentationDetents([.medium])
+                .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showingEditSheet) {
@@ -186,6 +193,17 @@ public struct DocumentReviewView: View {
         }
         .sheet(isPresented: $showingOrganizerSheet) {
             PageOrganizerSheet(store: store, documentID: documentID)
+        }
+        .sheet(isPresented: $showingWordExportSheet) {
+            WordExportSheet(
+                store: store,
+                documentID: documentID,
+                onShareFile: { docxURL in
+                    showingWordExportSheet = false
+                    shareFileURL = docxURL
+                },
+                onDismiss: { showingWordExportSheet = false }
+            )
         }
         .sheet(isPresented: $showingCopiedTextSheet) {
             extractedTextSheet
@@ -510,6 +528,16 @@ public struct DocumentReviewView: View {
                 ) {
                     showingSendOptions = false
                     Task { await exportAndSharePDF() }
+                }
+
+                sendActionRow(
+                    title: "Export to Word / Pages (.docx)",
+                    subtitle: "Editable headings, lists & tables — opens in Microsoft Word and Apple Pages",
+                    icon: "doc.richtext.fill",
+                    isPrimary: false
+                ) {
+                    showingSendOptions = false
+                    showingWordExportSheet = true
                 }
 
                 sendActionRow(

@@ -515,6 +515,35 @@ public final class PaperkeepStore {
         )
     }
 
+    public func buildStructuredDocument(docID: UUID) async throws -> StructuredDocument {
+        try await WordDocumentExporter.buildStructuredDocument(
+            documentID: docID,
+            repository: repository
+        )
+    }
+
+    public func exportWordDocument(
+        docID: UUID,
+        structuredDocument: StructuredDocument
+    ) async throws -> WordExportResult {
+        isExporting = true
+        defer { isExporting = false }
+
+        let safeName = Self.sanitizedFilename(structuredDocument.title)
+        var exportRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PaperkeepExports", isDirectory: true)
+        try? FileManager.default.createDirectory(at: exportRoot, withIntermediateDirectories: true)
+        var rvals = URLResourceValues()
+        rvals.isExcludedFromBackup = true
+        try? exportRoot.setResourceValues(rvals)
+        let exportDir = exportRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let destURL = exportDir.appendingPathComponent("\(safeName).docx")
+
+        return try await Task.detached(priority: .userInitiated) {
+            try WordDocumentExporter.exportDOCX(structuredDocument: structuredDocument, destinationURL: destURL)
+        }.value
+    }
+
     public func fullRecognizedText(for docID: UUID) async -> String {
         guard let doc = document(id: docID) else { return "" }
         var sections: [String] = []
