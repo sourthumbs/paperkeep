@@ -20,8 +20,11 @@ All camera edge detection, perspective correction, readability enhancement, text
 - **Photos Add-Only (`NSPhotoLibraryAddUsageDescription`):** Used only if you explicitly tap *Save Image to Photos*. Importing from Photos uses Apple's privacy-preserving system `PhotosPicker`.
 - **Contacts (`NSContactsUsageDescription`):** Used only if you explicitly tap *Add to Contacts* on a scanned business card. Paperkeep never reads or uploads your address book.
 
-## 4. Local Storage, Backups & Sharing
-Your scans are stored locally in Paperkeep's private app container protected by iOS file encryption and participate in iCloud/device backups only if you have enabled device backups in iOS Settings. Documents leave your device **only** when you explicitly choose to share or print them using Apple's native Share Sheet or AirPrint.
+## 4. Local Storage, Portable Backups & Sharing
+Your scans are stored locally in Paperkeep's private app container protected by iOS file encryption and participate in iCloud/device backups only if you have enabled device backups in iOS Settings. Documents leave your device **only** when you explicitly choose to share, print, or export a `.paperkeep` backup archive using Apple's native Share Sheet, Files picker, or AirDrop.
+
+- **Zero Paperkeep Servers:** Paperkeep operates no document-hosting servers and never initiates uploads to our infrastructure. If you choose to save a `.paperkeep` backup to a third-party cloud storage provider (such as iCloud Drive, Google Drive, Dropbox, or OneDrive) via Apple's Files integration, that provider transmits and stores the file under its own terms.
+- **What Backups Contain:** Portable `.paperkeep` backups preserve your original photographs, imported PDFs, non-destructive edits, signatures, recognized text, folders, and tags so you can continue editing after moving to a new iPhone. Password protection (AES-256-GCM) is enabled by default; **Paperkeep cannot recover a forgotten backup password**. Anyone with access to an explicitly unprotected backup file can view its contents.
 
 ## 5. Contact
 Questions or privacy inquiries: https://sourthumbs.com (GitHub: https://github.com/sourthumbs/paperkeep).

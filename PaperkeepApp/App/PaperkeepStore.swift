@@ -19,6 +19,16 @@ public struct OrganizationUndoEntry: Sendable {
     public let action: OrganizationUndoAction
 }
 
+public struct IncomingBackupSession: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let url: URL
+
+    public init(id: UUID = UUID(), url: URL) {
+        self.id = id
+        self.url = url
+    }
+}
+
 /// Central `@MainActor` store coordinating Paperkeep's disk-backed vault,
 /// bounded background image-processing + Vision OCR queue, Undo safety, and 30-day Trash Archive.
 @MainActor
@@ -30,10 +40,13 @@ public final class PaperkeepStore {
     public private(set) var isLoaded: Bool = false
     public private(set) var processingPageIDs: Set<UUID> = []
     public private(set) var isExporting: Bool = false
+    public private(set) var isCommittingRestore: Bool = false
     public private(set) var exportProgress: Double = 0
     public private(set) var bannerMessage: String?
     public private(set) var bannerUndoOrganizationAction: Bool = false
     public private(set) var errorMessage: String?
+    public var pendingIncomingBackupSession: IncomingBackupSession?
+    public private(set) var lastBackupCreatedAt: Date?
 
     // Elderly-safe user preferences (swipe-to-delete STRICTLY OFF by default!)
     public var autoCaptureEnabled: Bool {
@@ -55,6 +68,7 @@ public final class PaperkeepStore {
     private static let autoCaptureKey = "paperkeep.pref.autoCapture"
     private static let voiceGuidanceKey = "paperkeep.pref.voiceGuidance"
     private static let swipeDeleteKey = "paperkeep.pref.swipeToDelete"
+    private static let lastBackupKey = "paperkeep.pref.lastBackupCreatedAt"
 
     public init(rootURL: URL? = nil) throws {
         let vaultURL: URL
@@ -79,6 +93,7 @@ public final class PaperkeepStore {
         }
         self.voiceGuidanceEnabled = defaults.bool(forKey: Self.voiceGuidanceKey)
         self.swipeToDeleteEnabled = defaults.bool(forKey: Self.swipeDeleteKey) // Default false!
+        self.lastBackupCreatedAt = defaults.object(forKey: Self.lastBackupKey) as? Date
     }
 
     public func bootstrap() async {
@@ -102,16 +117,19 @@ public final class PaperkeepStore {
     }
 
     private static func cleanupStaleTempExports() {
-        let exportRoot = FileManager.default.temporaryDirectory.appendingPathComponent("PaperkeepExports", isDirectory: true)
-        guard let items = try? FileManager.default.contentsOfDirectory(
-            at: exportRoot,
-            includingPropertiesForKeys: [.contentModificationDateKey]
-        ) else { return }
+        let fm = FileManager.default
         let cutoff = Date().addingTimeInterval(-3600)
-        for item in items {
-            let mod = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            if mod < cutoff {
-                try? FileManager.default.removeItem(at: item)
+        for folderName in ["PaperkeepExports", "PaperkeepIncomingBackups"] {
+            let root = fm.temporaryDirectory.appendingPathComponent(folderName, isDirectory: true)
+            guard let items = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.contentModificationDateKey]
+            ) else { continue }
+            for item in items {
+                let mod = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if mod < cutoff {
+                    try? fm.removeItem(at: item)
+                }
             }
         }
     }
@@ -898,6 +916,162 @@ public final class PaperkeepStore {
         return try await Task.detached(priority: .userInitiated) {
             try WordDocumentExporter.exportDOCX(structuredDocument: structuredDocument, destinationURL: destURL)
         }.value
+    }
+
+    // MARK: - M8 Zero-Server Encrypted Backup & Phone-to-Phone Transfer
+
+    public func createBackupArchive(
+        password: String?,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> BackupExportSummary {
+        var exportRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PaperkeepExports", isDirectory: true)
+        try? FileManager.default.createDirectory(at: exportRoot, withIntermediateDirectories: true)
+        var rvals = URLResourceValues()
+        rvals.isExcludedFromBackup = true
+        try? exportRoot.setResourceValues(rvals)
+
+        let exportDir = exportRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        let filename = VaultBackupEngine.defaultBackupFilename()
+        let destURL = exportDir.appendingPathComponent(filename)
+
+        let repo = repository
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let summary = try await Task.detached(priority: .userInitiated) {
+            try await VaultBackupEngine.createBackup(
+                repository: repo,
+                destinationURL: destURL,
+                password: password,
+                appVersion: appVer,
+                onProgress: onProgress
+            )
+        }.value
+
+        return summary
+    }
+
+    /// Record confirmed backup save ONLY after system share/export reports completion (M8.1 P1.5).
+    public func recordConfirmedBackupSaved(date: Date = Date()) {
+        lastBackupCreatedAt = date
+        UserDefaults.standard.set(date, forKey: Self.lastBackupKey)
+    }
+
+    /// Safely copies an incoming Files / AirDrop / cloud provider `.paperkeep` archive into protected local staging
+    /// OFF the main actor (M8.1 P1.4) so large or remote cloud-provider downloads never stall the UI!
+    public func acquireLocalCopyOfIncomingBackup(from sourceURL: URL) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            let accessed = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if accessed { sourceURL.stopAccessingSecurityScopedResource() }
+            }
+
+            let fm = FileManager.default
+            var incomingRoot = fm.temporaryDirectory
+                .appendingPathComponent("PaperkeepIncomingBackups", isDirectory: true)
+            try fm.createDirectory(at: incomingRoot, withIntermediateDirectories: true)
+            var rvals = URLResourceValues()
+            rvals.isExcludedFromBackup = true
+            try? incomingRoot.setResourceValues(rvals)
+
+            let localCopy = incomingRoot.appendingPathComponent("\(UUID().uuidString).paperkeep")
+
+            var coordError: NSError?
+            var copyError: Error?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordError) { coordinatedURL in
+                do {
+                    if fm.fileExists(atPath: localCopy.path) {
+                        try fm.removeItem(at: localCopy)
+                    }
+                    try fm.copyItem(at: coordinatedURL, to: localCopy)
+                } catch {
+                    copyError = error
+                }
+            }
+            if let coordError { throw coordError }
+            if let copyError { throw copyError }
+            return localCopy
+        }.value
+    }
+
+    public func inspectBackupArchive(at localURL: URL) throws -> BackupInspectionInfo {
+        try VaultBackupEngine.inspectBackup(at: localURL)
+    }
+
+    public func stageBackupRestore(
+        from localURL: URL,
+        password: String?,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> RestorePlan {
+        let repo = repository
+        return try await Task.detached(priority: .userInitiated) {
+            try await VaultBackupEngine.stageAndPlanRestore(
+                archiveURL: localURL,
+                password: password,
+                repository: repo,
+                onProgress: onProgress
+            )
+        }.value
+    }
+
+    public func commitBackupRestore(
+        _ plan: RestorePlan,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> RestoreOutcome {
+        guard !isCommittingRestore else {
+            throw BackupContainerError.ioFailure("Another restore is already in progress.")
+        }
+        isCommittingRestore = true
+        defer { isCommittingRestore = false }
+
+        let repo = repository
+        let outcome = try await Task.detached(priority: .userInitiated) {
+            try await VaultBackupEngine.commitRestorePlan(plan, repository: repo, onProgress: onProgress)
+        }.value
+
+        try await reloadLists()
+
+        // Lazily rebuild derived processed previews & thumbnails in background for restored camera/photo pages!
+        for docID in outcome.restoredDocumentIDs {
+            if let doc = document(id: docID) {
+                for page in doc.pages where page.sourceKind != .pdfImport {
+                    enqueueProcessing(docID: doc.id, pageID: page.id, autoDetectQuad: false)
+                }
+            }
+        }
+
+        let totalAdded = outcome.addedCount + outcome.conflictCopiesAddedCount
+        if totalAdded > 0 {
+            showBanner("Restored \(totalAdded) scan\(totalAdded == 1 ? "" : "s"). Your existing scans were kept.")
+        } else {
+            showBanner("All scans from this backup are already on this iPhone.")
+        }
+        return outcome
+    }
+
+    public func cancelBackupRestore(_ plan: RestorePlan) {
+        // M8.1 P0.2: Never delete staged files while a restore commit is actively publishing!
+        guard !isCommittingRestore else { return }
+        VaultBackupEngine.cancelRestorePlan(plan)
+    }
+
+    public func handleIncomingBackupURL(_ url: URL) {
+        guard isLoaded else {
+            // Delay until startup recovery completes (M8.1 P1.9)
+            Task { @MainActor [weak self] in
+                while self?.isLoaded == false {
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                self?.handleIncomingBackupURL(url)
+            }
+            return
+        }
+        if isCommittingRestore || pendingIncomingBackupSession != nil {
+            showBanner("Finish your current backup restore before opening another one.")
+            return
+        }
+        pendingIncomingBackupSession = IncomingBackupSession(url: url)
     }
 
     public func fullRecognizedText(for docID: UUID) async -> String {

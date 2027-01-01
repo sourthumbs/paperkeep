@@ -53,6 +53,35 @@ public struct SettingsTrashView: View {
                 }
 
                 Section {
+                    NavigationLink {
+                        TransferBackupView(store: store)
+                    } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "externaldrive.badge.icloud")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(PaperkeepTheme.forestPrimary)
+                                .frame(width: 30)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Backup & Transfer to New iPhone")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(PaperkeepTheme.inkPrimary)
+                                Text(
+                                    store.lastBackupCreatedAt.map { "Last backup: \($0.formatted(date: .abbreviated, time: .omitted))" }
+                                        ?? "Save encrypted backups to iCloud Drive, Google Drive, Dropbox, or AirDrop"
+                                )
+                                .font(.footnote)
+                                .foregroundStyle(PaperkeepTheme.inkSecondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                } header: {
+                    Text("Backup & Transfer")
+                } footer: {
+                    Text("Zero Paperkeep servers. Move all your scans, folders, and tags safely whenever you switch iPhones.")
+                }
+
+                Section {
                     if store.trashedDocuments.isEmpty {
                         HStack(spacing: 12) {
                             Image(systemName: "trash")

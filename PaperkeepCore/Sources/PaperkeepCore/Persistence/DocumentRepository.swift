@@ -46,12 +46,29 @@ public struct ExportLease: Sendable {
     public var pages: [ExportPageSnapshot]
 }
 
+/// Library-wide immutable snapshot leased by `DocumentRepository` so concurrent captures,
+/// retakes, crops, or deletes NEVER corrupt an in-flight `.paperkeep` backup (M8 P0 #11).
+public struct LibraryBackupDocumentSnapshot: Sendable {
+    public var document: ScanDocument
+    public var pageFiles: [(pageID: UUID, originalFilename: String, originalURL: URL, freshOCRFilename: String?, freshOCRURL: URL?)]
+}
+
+public struct LibraryBackupLease: Sendable {
+    public var leaseID: UUID
+    public var createdAt: Date
+    public var organization: OrganizationCatalog
+    public var documents: [LibraryBackupDocumentSnapshot]
+    public var excludedTrashCount: Int
+    public var estimatedByteCount: UInt64
+}
+
 /// Crash-safe, file-backed document repository with immutable revision-addressed assets,
 /// export leases, revision-checked async commits, and durable deletion tombstones.
 public actor DocumentRepository {
     public let rootURL: URL
     public let documentsURL: URL
     public let exportsURL: URL
+    public let restoreStagingURL: URL
     private let fm = FileManager.default
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
@@ -64,6 +81,7 @@ public actor DocumentRepository {
         self.rootURL = rootURL
         self.documentsURL = rootURL.appendingPathComponent("Documents", isDirectory: true)
         self.exportsURL = rootURL.appendingPathComponent("Exports", isDirectory: true)
+        self.restoreStagingURL = rootURL.appendingPathComponent("RestoreStaging", isDirectory: true)
         self.encoder = JSONEncoder()
         self.encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         self.encoder.dateEncodingStrategy = .iso8601
@@ -72,6 +90,7 @@ public actor DocumentRepository {
 
         try fm.createDirectory(at: documentsURL, withIntermediateDirectories: true)
         try fm.createDirectory(at: exportsURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: restoreStagingURL, withIntermediateDirectories: true)
     }
 
     // MARK: - Paths (Revision-Addressed Immutable Assets!)
@@ -155,6 +174,157 @@ public actor DocumentRepository {
     public func releaseExportLease(_ leaseID: UUID) {
         activeLeasePaths.removeValue(forKey: leaseID)
         flushDeferredDeletes()
+    }
+
+    /// Strict backup inventory (M8.1 P0.5): NEVER swallows directory read errors or undecodable manifests!
+    /// Guarantees a backup never silently omits an existing user document or damaged organization catalog.
+    private func strictBackupInventory() throws -> (active: [ScanDocument], trashedCount: Int) {
+        let entries = try fm.contentsOfDirectory(
+            at: documentsURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )
+        var active: [ScanDocument] = []
+        var trashedCount = 0
+        for dir in entries {
+            let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard isDir else { continue }
+            guard UUID(uuidString: dir.lastPathComponent) != nil else { continue }
+            let mURL = dir.appendingPathComponent("manifest.json")
+            guard fm.fileExists(atPath: mURL.path) else {
+                throw RepositoryError.ioFailure("A scan folder (\(dir.lastPathComponent)) is missing its manifest and cannot be safely backed up.")
+            }
+            let data = try Data(contentsOf: mURL)
+            let doc = try decoder.decode(ScanDocument.self, from: data)
+            if doc.isTrashed {
+                trashedCount += 1
+            } else {
+                active.append(doc)
+            }
+        }
+        return (active.sorted { $0.updatedAt > $1.updatedAt }, trashedCount)
+    }
+
+    /// Acquire a coherent library-wide immutable snapshot pinning every active document's authoritative assets (M8 P0 #11 + M8.1 P0.5).
+    /// Fails loudly if ANY document manifest is unreadable, organization catalog is unavailable/corrupt, or original asset is missing!
+    public func acquireLibraryBackupLease(now: Date = Date()) throws -> LibraryBackupLease {
+        let inventory = try strictBackupInventory()
+        let activeDocs = inventory.active
+        let orgResult = loadOrganizationCatalogWithStatus()
+        switch orgResult.status {
+        case .clean, .recoveredFromBackup:
+            break
+        case .quarantinedCorrupt:
+            throw RepositoryError.ioFailure("Your folder catalog needed repair before backing up. Please retry now that it has been reset.")
+        case .unsupportedFutureSchema:
+            throw RepositoryError.ioFailure("Folders were created by a newer version of Paperkeep. Please update before creating a backup.")
+        }
+        let org = orgResult.catalog
+        let leaseID = UUID()
+        var pinned = Set<String>()
+        var docSnapshots: [LibraryBackupDocumentSnapshot] = []
+        var totalBytes: UInt64 = 0
+
+        for doc in activeDocs {
+            // Pin the document directory itself too so permanent deletion defers cleanly while leased (M8.1 P1.1)!
+            pinned.insert(canonicalPath(documentDirectory(for: doc.id)))
+            var pageEntries: [(pageID: UUID, originalFilename: String, originalURL: URL, freshOCRFilename: String?, freshOCRURL: URL?)] = []
+            for page in doc.pages {
+                let origURL = originalFileURL(docID: doc.id, page: page)
+                guard fm.fileExists(atPath: origURL.path) else {
+                    throw RepositoryError.ioFailure("Missing original scan file for \"\(doc.title)\".")
+                }
+                pinned.insert(canonicalPath(origURL))
+                if let sz = (try? fm.attributesOfItem(atPath: origURL.path)[.size] as? NSNumber)?.uint64Value {
+                    totalBytes += sz
+                }
+
+                var ocrName: String?
+                var ocrURL: URL?
+                if let rev = page.ocrRevision, page.hasFreshOCR {
+                    let candidate = ocrFileURL(docID: doc.id, pageID: page.id, revision: rev)
+                    if fm.fileExists(atPath: candidate.path) {
+                        ocrName = candidate.lastPathComponent
+                        ocrURL = candidate
+                        pinned.insert(canonicalPath(candidate))
+                        if let sz = (try? fm.attributesOfItem(atPath: candidate.path)[.size] as? NSNumber)?.uint64Value {
+                            totalBytes += sz
+                        }
+                    }
+                }
+                pageEntries.append((
+                    pageID: page.id,
+                    originalFilename: page.originalFilename,
+                    originalURL: origURL,
+                    freshOCRFilename: ocrName,
+                    freshOCRURL: ocrURL
+                ))
+            }
+            docSnapshots.append(LibraryBackupDocumentSnapshot(document: doc, pageFiles: pageEntries))
+        }
+
+        activeLeasePaths[leaseID] = pinned
+        return LibraryBackupLease(
+            leaseID: leaseID,
+            createdAt: now,
+            organization: org,
+            documents: docSnapshots,
+            excludedTrashCount: inventory.trashedCount,
+            estimatedByteCount: totalBytes
+        )
+    }
+
+    /// True if a live or trashed document directory already exists on disk for `docID`.
+    public func documentDirectoryExists(id: UUID) -> Bool {
+        fm.fileExists(atPath: documentDirectory(for: id).path)
+    }
+
+    /// Exclusive atomic publication of a complete pre-validated staged document directory (M8.1 P0.1 + P0.3 + P1.2):
+    /// - NEVER overwrites an existing live or trashed document directory!
+    /// - Publishes the complete document (all original page files + OCR + manifest.json) in ONE same-volume move
+    ///   so startup recovery can NEVER see a half-written live document directory!
+    public func publishPreparedDocumentDirectory(from preparedDir: URL, documentID: UUID) throws {
+        let destDir = documentDirectory(for: documentID)
+        guard !fm.fileExists(atPath: destDir.path) else {
+            throw RepositoryError.ioFailure("Destination scan \(documentID.uuidString) already exists and cannot be overwritten.")
+        }
+        try fm.moveItem(at: preparedDir, to: destDir)
+    }
+
+    /// Convenience wrapper for tests/direct callers that builds a complete staged directory outside `Documents/`
+    /// and exclusively moves it into place using streaming file copies (zero whole-file Data loading!).
+    public func publishRestoredDocument(
+        manifest: ScanDocument,
+        pageSources: [(pageID: UUID, originalFilename: String, sourceOriginalURL: URL, ocrFilename: String?, sourceOCRURL: URL?)]
+    ) throws {
+        let prepDir = restoreStagingURL.appendingPathComponent(".prep-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: prepDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: prepDir) }
+
+        var cleanDoc = manifest
+        for i in cleanDoc.pages.indices {
+            cleanDoc.pages[i].processedFilename = nil
+            cleanDoc.pages[i].thumbnailFilename = nil
+        }
+
+        for src in pageSources {
+            let pageDir = prepDir
+                .appendingPathComponent("pages", isDirectory: true)
+                .appendingPathComponent(src.pageID.uuidString, isDirectory: true)
+            try fm.createDirectory(at: pageDir, withIntermediateDirectories: true)
+            let safeOrigName = URL(fileURLWithPath: src.originalFilename).lastPathComponent
+            let destOrig = pageDir.appendingPathComponent(safeOrigName)
+            try fm.copyItem(at: src.sourceOriginalURL, to: destOrig)
+
+            if let ocrName = src.ocrFilename, let srcOCR = src.sourceOCRURL, fm.fileExists(atPath: srcOCR.path) {
+                let safeOCRName = URL(fileURLWithPath: ocrName).lastPathComponent
+                let destOCR = pageDir.appendingPathComponent(safeOCRName)
+                try fm.copyItem(at: srcOCR, to: destOCR)
+            }
+        }
+        let manifestData = try encoder.encode(cleanDoc)
+        try writeAtomic(manifestData, to: prepDir.appendingPathComponent("manifest.json"))
+        try publishPreparedDocumentDirectory(from: prepDir, documentID: cleanDoc.id)
     }
 
     private func isPathPinned(_ path: String) -> Bool {
@@ -437,7 +607,16 @@ public actor DocumentRepository {
     public func permanentlyDeleteDocument(id: UUID) throws {
         let dir = documentDirectory(for: id)
         if fm.fileExists(atPath: dir.path) {
-            try fm.removeItem(at: dir)
+            // M8.1 P1.1: Respect active export/backup leases — defer deletion if any path inside `dir` is pinned!
+            let dirPath = canonicalPath(dir)
+            let pinnedInside = activeLeasePaths.values.contains { set in
+                set.contains { $0 == dirPath || $0.hasPrefix(dirPath + "/") }
+            }
+            if pinnedInside {
+                deferredDeletePaths.insert(dirPath)
+            } else {
+                try fm.removeItem(at: dir)
+            }
         }
         var catalog = loadOrganizationCatalog()
         let beforeRev = catalog.revision
@@ -551,6 +730,35 @@ public actor DocumentRepository {
 
     public func recoverInterruptedWrites(now: Date = Date(), trashRetentionDays: Int = 30) throws -> RecoveryReport {
         var report = RecoveryReport()
+
+        // M8.1 P0.3: Reconcile any durable RestoreJournal BEFORE cleaning abandoned staging directories!
+        // If the app crashed after publishing documents but before merging folders/tags, complete the org merge now!
+        if let stagedItems = try? fm.contentsOfDirectory(at: restoreStagingURL, includingPropertiesForKeys: nil) {
+            for item in stagedItems {
+                let journalURL = item.appendingPathComponent("restore_journal.json")
+                if fm.fileExists(atPath: journalURL.path),
+                   let jData = try? Data(contentsOf: journalURL),
+                   let journal = try? decoder.decode(VaultRestoreJournal.self, from: jData),
+                   !journal.committedSourceToDestMap.isEmpty,
+                   journal.phase != .completed {
+                    let orgURL = item.appendingPathComponent("payload/organization.json")
+                    if let orgData = try? Data(contentsOf: orgURL),
+                       let backupOrg = try? decoder.decode(OrganizationCatalog.self, from: orgData) {
+                        let map = journal.committedSourceToDestMap
+                        _ = try? mutateOrganizationCatalog { live in
+                            _ = VaultBackupEngine.mergeOrganizationCatalog(
+                                backupOrg: OrganizationEngine.reconciled(backupOrg),
+                                sourceToDestDocMap: map,
+                                into: &live
+                            )
+                        }
+                    }
+                }
+                try? fm.removeItem(at: item)
+                report.removedTempFiles += 1
+            }
+        }
+
         guard let docDirs = try? fm.contentsOfDirectory(at: documentsURL, includingPropertiesForKeys: nil) else {
             return report
         }

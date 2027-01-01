@@ -8,15 +8,18 @@ import UIKit
 public struct NativeShareSheet: UIViewControllerRepresentable {
     public let items: [Any]
     public var onComplete: (() -> Void)?
+    public var onCompletedResult: ((Bool) -> Void)?
 
-    public init(items: [Any], onComplete: (() -> Void)? = nil) {
+    public init(items: [Any], onComplete: (() -> Void)? = nil, onCompletedResult: ((Bool) -> Void)? = nil) {
         self.items = items
         self.onComplete = onComplete
+        self.onCompletedResult = onCompletedResult
     }
 
     public func makeUIViewController(context: Context) -> UIActivityViewController {
         let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
-        vc.completionWithItemsHandler = { _, _, _, _ in
+        vc.completionWithItemsHandler = { _, completed, _, _ in
+            onCompletedResult?(completed)
             onComplete?()
         }
         return vc

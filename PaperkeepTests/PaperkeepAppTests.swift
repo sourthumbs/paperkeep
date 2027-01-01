@@ -290,4 +290,60 @@ final class PaperkeepAppTests: XCTestCase {
         await store.undo(docID: doc.id)
         XCTAssertEqual(store.document(id: doc.id)?.pages[0].edits.signatures[0].placementRect, initialRect)
     }
+
+    // MARK: - 5. M8 Red Team: End-to-End Encrypted Store Backup & Cross-Device Restore
+
+    @MainActor
+    func testM8StoreEndToEndEncryptedBackupAndRestoreBetweenTwoPhones() async throws {
+        UserDefaults.standard.removeObject(forKey: "paperkeep.pref.lastBackupCreatedAt")
+        let (storeA, dirA) = try makeTempStore()
+        let (storeB, dirB) = try makeTempStore()
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+        await storeA.bootstrap()
+        await storeB.bootstrap()
+
+        // Phone A creates a folder, tag, and scanned receipt
+        let medical = try await storeA.createFolder(name: "Medical")
+        let createdInsuranceTag = await storeA.createOrFindTag(name: "Insurance")
+        let tag = try XCTUnwrap(createdInsuranceTag)
+        let docA = try await storeA.createDocument(title: "Pharmacy Receipt", folderID: medical.id)
+        let (_, pageA) = try await storeA.appendCapturedPage(to: docA.id, jpegData: renderTestReceiptJPEG(), autoDetectStillQuad: false)
+        await storeA.toggleTag(tag.id, forDocument: docA.id)
+
+        let deadlineA = Date().addingTimeInterval(8.0)
+        while storeA.processingPageIDs.contains(pageA.id) && Date() < deadlineA {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+
+        // Create encrypted backup from Phone A (P1.5: timestamp updates ONLY on confirmed share/save completion!)
+        let summary = try await storeA.createBackupArchive(password: "MySecureTransfer1!")
+        XCTAssertTrue(summary.isEncrypted)
+        XCTAssertEqual(summary.documentCount, 1)
+        XCTAssertNil(storeA.lastBackupCreatedAt, "P1.5: Must not claim backup saved before share/export completes!")
+        storeA.recordConfirmedBackupSaved(date: summary.createdAt)
+        XCTAssertNotNil(storeA.lastBackupCreatedAt)
+
+        // Phone B already has its own scan
+        let docB = try await storeB.createDocument(title: "Phone B Native Scan")
+        _ = try await storeB.appendCapturedPage(to: docB.id, jpegData: renderTestReceiptJPEG(), autoDetectStillQuad: false)
+
+        // Phone B acquires (off MainActor!), inspects, stages, and commits Phone A's backup!
+        let localCopy = try await storeB.acquireLocalCopyOfIncomingBackup(from: summary.fileURL)
+        defer { try? FileManager.default.removeItem(at: localCopy) }
+        let inspected = try storeB.inspectBackupArchive(at: localCopy)
+        XCTAssertTrue(inspected.isEncrypted)
+
+        let plan = try await storeB.stageBackupRestore(from: localCopy, password: "MySecureTransfer1!")
+        XCTAssertEqual(plan.willAddCount, 1)
+        let outcome = try await storeB.commitBackupRestore(plan)
+        XCTAssertEqual(outcome.addedCount, 1)
+
+        // Verify Phone B now has BOTH scans + restored folder & tag!
+        XCTAssertEqual(storeB.documents.count, 2)
+        XCTAssertEqual(storeB.folder(for: docA.id)?.name, "Medical")
+        XCTAssertEqual(storeB.tags(for: docA.id).map(\.displayName), ["Insurance"])
+    }
 }

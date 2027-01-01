@@ -252,8 +252,9 @@ public enum SearchablePDFEngine {
                 return (true, 0)
             }
 
-            guard let cgImage = LocalOCREngine.makePDFStreamableJPEGImage(
-                url: assetURL,
+            guard let cgImage = loadExportReadyCGImage(
+                page: page,
+                assetURL: assetURL,
                 maxLongEdge: options.maxLongEdgePixels,
                 quality: options.jpegQuality
             ) else {
@@ -314,10 +315,17 @@ public enum SearchablePDFEngine {
         options: PDFExportOptions
     ) throws -> (searchable: Bool, skippedStale: Int) {
         try autoreleasepool {
-            guard let frontImg = LocalOCREngine.makePDFStreamableJPEGImage(url: frontURL, maxLongEdge: 2200, quality: options.jpegQuality) else {
+            guard let frontImg = loadExportReadyCGImage(
+                page: frontPage,
+                assetURL: frontURL,
+                maxLongEdge: 2200,
+                quality: options.jpegQuality
+            ) else {
                 throw PDFExportError.unreadablePageAsset(frontPage.id)
             }
-            let backImg: CGImage? = backURL.flatMap { LocalOCREngine.makePDFStreamableJPEGImage(url: $0, maxLongEdge: 2200, quality: options.jpegQuality) }
+            let backImg: CGImage? = (backPage != nil && backURL != nil)
+                ? loadExportReadyCGImage(page: backPage!, assetURL: backURL!, maxLongEdge: 2200, quality: options.jpegQuality)
+                : nil
 
             let rects = CoordinateMath.dualSidedCardRects(
                 frontSize: CGSize(width: frontImg.width, height: frontImg.height),
@@ -359,6 +367,50 @@ public enum SearchablePDFEngine {
             context.endPDFPage()
             return (drew, skipped)
         }
+    }
+
+    // MARK: - Mandatory Export-Readiness Privacy Gate (M8.1 P0.4)
+
+    /// Ensures a restored or newly edited page whose processed derivative hasn't been cached yet
+    /// NEVER falls back to drawing the uncropped original photo (preventing cropped-out private text leaks!).
+    private static func loadExportReadyCGImage(
+        page: ScannedPage,
+        assetURL: URL,
+        maxLongEdge: Int,
+        quality: Double
+    ) -> CGImage? {
+        let needsOnTheFlyRender =
+            page.sourceKind != .pdfImport &&
+            page.processedFilename == nil &&
+            (page.edits.cropQuad != .fullFrame ||
+             page.edits.rotationDegrees != 0 ||
+             page.edits.enhancement != .colorOriginal ||
+             !page.edits.adjustments.isNeutral)
+
+        if needsOnTheFlyRender {
+            guard let rendered = try? ImageProcessingEngine.processPage(
+                originalURL: assetURL,
+                edits: page.edits,
+                maxLongEdge: maxLongEdge,
+                jpegQuality: quality
+            ),
+            let provider = CGDataProvider(data: rendered.jpegData as CFData),
+            let cg = CGImage(
+                jpegDataProviderSource: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            ) else {
+                return nil
+            }
+            return cg
+        }
+
+        return LocalOCREngine.makePDFStreamableJPEGImage(
+            url: assetURL,
+            maxLongEdge: maxLongEdge,
+            quality: quality
+        )
     }
 
     // MARK: - Core Text Invisible Searchable Text Layer

@@ -29,6 +29,15 @@ struct PaperkeepApp: App {
                             }
                             #endif
                         }
+                        .onOpenURL { incomingURL in
+                            // M8.1 P1.9: Serialize incoming backup opens safely & never auto-modify the library!
+                            store.handleIncomingBackupURL(incomingURL)
+                        }
+                        .sheet(item: Bindable(store).pendingIncomingBackupSession) { session in
+                            IncomingBackupRestoreSheet(store: store, sourceURL: session.url) {
+                                store.pendingIncomingBackupSession = nil
+                            }
+                        }
                 } else {
                     ContentUnavailableView(
                         "Unable to Open Paperkeep",

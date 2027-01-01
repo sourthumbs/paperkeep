@@ -1314,6 +1314,416 @@ final class PaperkeepCoreTests: XCTestCase {
         }
     }
 
+    // MARK: - 14. M8 Red Team: Zero-Server Encrypted Backup Container & Phone-to-Phone Merge Restore
+
+    func testM8EncryptedBackupContainerSecurityTamperTruncationWrongPasswordAndNoPlaintextLeak() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pk-m8-crypto-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Create a multi-chunk payload (~2.3 MiB across 3 chunks with 1 MiB chunkSize!) containing sensitive secrets
+        let srcURL = tmpDir.appendingPathComponent("plain.bin")
+        var payload = Data("Confidential Medical Record | Cardiology | Medicare | SSN-4242\n".utf8)
+        let repeating = Data(repeating: 0x41, count: 1_024 * 1_024)
+        payload.append(repeating)
+        payload.append(repeating)
+        payload.append(Data("END-OF-SENSITIVE-PAYLOAD-9999".utf8))
+        try payload.write(to: srcURL)
+
+        let encURL = tmpDir.appendingPathComponent("vault.paperkeep")
+        try PaperkeepBackupContainer.sealFile(
+            from: srcURL,
+            to: encURL,
+            password: "CorrectHorseBattery99!",
+            kdfIterations: 100_000,
+            chunkSize: 1_048_576
+        )
+
+        // 1. ZERO plaintext metadata or content leaks anywhere in the encrypted .paperkeep file!
+        let rawArchive = try Data(contentsOf: encURL)
+        let rawASCII = String(decoding: rawArchive, as: UTF8.self)
+        XCTAssertFalse(rawASCII.contains("Confidential"), "Encrypted archive must NEVER leak plaintext!")
+        XCTAssertFalse(rawASCII.contains("Cardiology"))
+        XCTAssertFalse(rawASCII.contains("SSN-4242"))
+        XCTAssertFalse(rawASCII.contains("END-OF-SENSITIVE"))
+
+        // 2. Correct password roundtrips bit-for-bit across all 3 chunks!
+        let outURL = tmpDir.appendingPathComponent("opened.bin")
+        let header = try PaperkeepBackupContainer.openFile(from: encURL, to: outURL, password: "CorrectHorseBattery99!")
+        XCTAssertTrue(header.isEncrypted)
+        XCTAssertEqual(try Data(contentsOf: outURL), payload)
+
+        // 3. Wrong password MUST fail immediately and produce ZERO output!
+        let badPwdOut = tmpDir.appendingPathComponent("badpwd.bin")
+        XCTAssertThrowsError(try PaperkeepBackupContainer.openFile(from: encURL, to: badPwdOut, password: "WrongPassword123!")) { err in
+            XCTAssertEqual(err as? BackupContainerError, .incorrectPasswordOrTampered)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badPwdOut.path))
+
+        // 4. Missing password on encrypted file -> .passwordRequired
+        XCTAssertThrowsError(try PaperkeepBackupContainer.openFile(from: encURL, to: badPwdOut, password: nil)) { err in
+            XCTAssertEqual(err as? BackupContainerError, .passwordRequired)
+        }
+
+        // 5. Bit-flip in outer header (authenticated as AAD!) -> rejected!
+        var headerFlipped = rawArchive
+        headerFlipped[60] ^= 0x01 // flip bit in reserved header byte!
+        let headerFlipURL = tmpDir.appendingPathComponent("hdr_flip.paperkeep")
+        try headerFlipped.write(to: headerFlipURL)
+        XCTAssertThrowsError(try PaperkeepBackupContainer.openFile(from: headerFlipURL, to: badPwdOut, password: "CorrectHorseBattery99!"))
+
+        // 6. Bit-flip in middle ciphertext chunk -> rejected!
+        var bodyFlipped = rawArchive
+        bodyFlipped[rawArchive.count / 2] ^= 0x80
+        let bodyFlipURL = tmpDir.appendingPathComponent("body_flip.paperkeep")
+        try bodyFlipped.write(to: bodyFlipURL)
+        XCTAssertThrowsError(try PaperkeepBackupContainer.openFile(from: bodyFlipURL, to: badPwdOut, password: "CorrectHorseBattery99!"))
+
+        // 7. Truncation (removing final chunk so isFinal==1 is missing!) -> rejected!
+        let truncatedURL = tmpDir.appendingPathComponent("trunc.paperkeep")
+        try rawArchive.prefix(rawArchive.count - 1024).write(to: truncatedURL)
+        XCTAssertThrowsError(try PaperkeepBackupContainer.openFile(from: truncatedURL, to: badPwdOut, password: "CorrectHorseBattery99!"))
+
+        // 8. Trailing unauthenticated byte appended after final chunk -> rejected!
+        var withTrailing = rawArchive
+        withTrailing.append(0xFF)
+        let trailingURL = tmpDir.appendingPathComponent("trailing.paperkeep")
+        try withTrailing.write(to: trailingURL)
+        XCTAssertThrowsError(try PaperkeepBackupContainer.openFile(from: trailingURL, to: badPwdOut, password: "CorrectHorseBattery99!"))
+
+        // 9. Unsupported future format version -> clean typed error!
+        var futureVer = rawArchive
+        futureVer[4] = 99
+        futureVer[5] = 0
+        let futureURL = tmpDir.appendingPathComponent("future.paperkeep")
+        try futureVer.write(to: futureURL)
+        XCTAssertThrowsError(try PaperkeepBackupContainer.inspectHeader(at: futureURL)) { err in
+            XCTAssertEqual(err as? BackupContainerError, .unsupportedFormatVersion(99))
+        }
+
+        // 10. Unencrypted checksummed mode roundtrips & detects bit flips!
+        let plainArchURL = tmpDir.appendingPathComponent("plain.paperkeep")
+        try PaperkeepBackupContainer.sealFile(from: srcURL, to: plainArchURL, password: nil)
+        let plainOut = tmpDir.appendingPathComponent("plain_opened.bin")
+        let plainHdr = try PaperkeepBackupContainer.openFile(from: plainArchURL, to: plainOut, password: nil)
+        XCTAssertFalse(plainHdr.isEncrypted)
+        XCTAssertEqual(try Data(contentsOf: plainOut), payload)
+        var corruptPlain = try Data(contentsOf: plainArchURL)
+        corruptPlain[120] ^= 0x04
+        let corruptPlainURL = tmpDir.appendingPathComponent("corrupt_plain.paperkeep")
+        try corruptPlain.write(to: corruptPlainURL)
+        XCTAssertThrowsError(try PaperkeepBackupContainer.openFile(from: corruptPlainURL, to: badPwdOut, password: nil))
+    }
+
+    func testM8VaultBackupFullPhoneTransferMergeConflictsIdempotencyTrashAndCrashStaging() async throws {
+        let (phoneA, dirA) = try makeTempRepo()
+        let (phoneB, dirB) = try makeTempRepo()
+        let (phoneC, dirC) = try makeTempRepo()
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+            try? FileManager.default.removeItem(at: dirC)
+        }
+
+        // --- Populate Phone A: nested folders, tags, edited/signed photo + OCR, and a trashed scan ---
+        let jpeg1 = try renderSyntheticDocumentJPEG(labels: [("CARDIOLOGY REPORT 2027", CGPoint(x: 0.12, y: 0.80), 46)])
+        let jpeg2 = try renderSyntheticDocumentJPEG(labels: [("AUTO INSURANCE POLICY", CGPoint(x: 0.12, y: 0.80), 46)])
+        let jpegTrashed = try renderSyntheticDocumentJPEG(labels: [("OLD JUNK MAIL", CGPoint(x: 0.12, y: 0.80), 46)])
+
+        var doc1 = try await phoneA.createDocument(title: "Cardiology Visit")
+        let (d1a, p1) = try await phoneA.appendCapturedPage(to: doc1.id, originalData: jpeg1)
+        doc1 = d1a
+        XCTAssertTrue(DocumentMutationEngine.updateAdjustments(in: &doc1, pageID: p1.id, adjustments: PageAdjustments(exposureEV: 0.3, contrast: 1.2)))
+        let sig = SignaturePlacement(
+            strokes: [SignatureStroke(points: [NormalizedPoint(x: 0.1, y: 0.2), NormalizedPoint(x: 0.9, y: 0.8)])],
+            placementRect: NormalizedRect(x: 0.4, y: 0.1, width: 0.35, height: 0.12),
+            inkHex: "#A21D32"
+        )
+        XCTAssertTrue(DocumentMutationEngine.addSignature(in: &doc1, pageID: p1.id, signature: sig))
+        try await phoneA.saveManifest(doc1)
+        let ocr1 = OCRPageRecord(
+            processingRevision: doc1.pages[0].edits.processingRevision,
+            lines: [OCRLineRecord(text: "CARDIOLOGY REPORT 2027", box: NormalizedRect(x: 0.1, y: 0.8, width: 0.6, height: 0.05), confidence: 0.99)]
+        )
+        doc1 = try await phoneA.saveOCRRecord(docID: doc1.id, pageID: p1.id, record: ocr1).document
+
+        let doc2 = try await phoneA.createDocument(title: "Auto Insurance")
+        _ = try await phoneA.appendCapturedPage(to: doc2.id, originalData: jpeg2)
+
+        let docTrashed = try await phoneA.createDocument(title: "Deleted Junk")
+        _ = try await phoneA.appendCapturedPage(to: docTrashed.id, originalData: jpegTrashed)
+        _ = try await phoneA.moveDocumentToTrash(id: docTrashed.id)
+
+        // Nested folders & tags on Phone A
+        let doc1ID = doc1.id
+        let (_, folderIDs): (OrganizationCatalog, (UUID, UUID)) = try await phoneA.mutateOrganizationCatalog { cat in
+            let med = try OrganizationEngine.createFolder(name: "Medical", in: &cat)
+            let cardio = try OrganizationEngine.createFolder(name: "Cardiology", parentID: med.id, in: &cat)
+            try OrganizationEngine.assignDocument(doc1ID, toFolder: cardio.id, in: &cat)
+            let urgent = try OrganizationEngine.createOrFindTag(name: "Urgent", in: &cat)
+            try OrganizationEngine.toggleTag(urgent.id, forDocument: doc1ID, in: &cat)
+            return (med.id, cardio.id)
+        }
+        let (fMedicalID, fCardioID) = folderIDs
+
+        // Export encrypted backup from Phone A!
+        let backupURL = dirA.appendingPathComponent(VaultBackupEngine.defaultBackupFilename())
+        XCTAssertTrue(backupURL.lastPathComponent.hasPrefix("Paperkeep Backup "))
+        XCTAssertTrue(backupURL.lastPathComponent.hasSuffix(".paperkeep"))
+
+        let exportSummary = try await VaultBackupEngine.createBackup(
+            repository: phoneA,
+            destinationURL: backupURL,
+            password: "TransferPass2027!",
+            kdfIterations: 100_000
+        )
+        XCTAssertEqual(exportSummary.documentCount, 2)
+        XCTAssertEqual(exportSummary.excludedTrashCount, 1)
+        XCTAssertEqual(exportSummary.folderCount, 2)
+        XCTAssertEqual(exportSummary.tagCount, 1)
+        XCTAssertTrue(exportSummary.isEncrypted)
+
+        // --- Populate Phone B with preexisting scans + a CONFLICTING edit of doc1 + doc2 in Trash! ---
+        let docExistingB = try await phoneB.createDocument(title: "Existing Phone B Lease")
+        _ = try await phoneB.appendCapturedPage(to: docExistingB.id, originalData: jpeg2)
+
+        // Conflicting version of doc1 (same UUID, different title!) on Phone B
+        var conflictingDoc1 = doc1
+        conflictingDoc1.title = "Cardiology Visit — Edited on Phone B"
+        try await phoneB.publishRestoredDocument(
+            manifest: conflictingDoc1,
+            pageSources: [(p1.id, p1.originalFilename, phoneA.originalFileURL(docID: doc1.id, page: p1), nil, nil)]
+        )
+
+        // doc2 previously deleted into Trash on Phone B!
+        var trashedDoc2OnB = try await phoneA.loadDocument(id: doc2.id)
+        trashedDoc2OnB.trashedAt = Date()
+        try await phoneB.publishRestoredDocument(
+            manifest: trashedDoc2OnB,
+            pageSources: [(trashedDoc2OnB.pages[0].id, trashedDoc2OnB.pages[0].originalFilename, phoneA.originalFileURL(docID: doc2.id, page: trashedDoc2OnB.pages[0]), nil, nil)]
+        )
+        _ = try await phoneB.mutateOrganizationCatalog { cat in
+            _ = try OrganizationEngine.createOrFindTag(name: "urgent", in: &cat) // lowercase duplicate tag!
+        }
+
+        // Restore Phone A's backup onto Phone B (Round 1)
+        let planB1 = try await VaultBackupEngine.stageAndPlanRestore(
+            archiveURL: backupURL,
+            password: "TransferPass2027!",
+            repository: phoneB
+        )
+        XCTAssertEqual(planB1.willAddCount, 0)
+        XCTAssertEqual(planB1.conflictCopiesCount, 1, "Conflicting UUID with different content must keep BOTH!")
+        XCTAssertEqual(planB1.previouslyTrashedCount, 1, "Previously trashed doc must be respected!")
+
+        let outcomeB1 = try await VaultBackupEngine.commitRestorePlan(planB1, repository: phoneB)
+        XCTAssertEqual(outcomeB1.conflictCopiesAddedCount, 1)
+        XCTAssertEqual(outcomeB1.skippedTrashedCount, 1)
+        let activeDocsB = try await phoneB.listDocuments(includeTrashed: false)
+        XCTAssertEqual(activeDocsB.count, 3, "Phone B keeps its lease + its edited doc1 + Phone A's restored copy!")
+        let orgB = await phoneB.loadOrganizationCatalog()
+        XCTAssertNotNil(orgB.foldersByID[fMedicalID])
+        XCTAssertNotNil(orgB.foldersByID[fCardioID])
+        XCTAssertEqual(orgB.tagsByID.count, 1, "Case-insensitive 'urgent' and 'Urgent' must unify cleanly!")
+
+        // Idempotency check (Round 2): restoring the EXACT SAME backup again creates ZERO new conflict copies!
+        let planB2 = try await VaultBackupEngine.stageAndPlanRestore(
+            archiveURL: backupURL,
+            password: "TransferPass2027!",
+            repository: phoneB
+        )
+        XCTAssertEqual(planB2.willAddCount, 0)
+        XCTAssertEqual(planB2.conflictCopiesCount, 0, "Repeated restore MUST be 100% idempotent!")
+        XCTAssertEqual(planB2.alreadyHereCount, 1)
+        VaultBackupEngine.cancelRestorePlan(planB2)
+
+        // --- Fresh Empty Phone C restores Phone A's backup cleanly & exports searchable PDF ---
+        let planC = try await VaultBackupEngine.stageAndPlanRestore(
+            archiveURL: backupURL,
+            password: "TransferPass2027!",
+            repository: phoneC
+        )
+        XCTAssertEqual(planC.willAddCount, 2)
+        let outcomeC = try await VaultBackupEngine.commitRestorePlan(planC, repository: phoneC)
+        XCTAssertEqual(outcomeC.addedCount, 2)
+        let restoredDoc1 = try await phoneC.loadDocument(id: doc1.id)
+        XCTAssertEqual(restoredDoc1.pages[0].edits.signatures.first?.inkHex, "#A21D32")
+        XCTAssertEqual(restoredDoc1.pages[0].edits.adjustments.exposureEV, 0.3, accuracy: 0.001)
+        let pdfOutC = dirC.appendingPathComponent("restored.pdf")
+        let pdfResC = try await SearchablePDFEngine.exportPDF(document: restoredDoc1, repository: phoneC, destinationURL: pdfOutC)
+        XCTAssertEqual(pdfResC.pageCount, 1)
+        XCTAssertTrue((PDFDocument(url: pdfOutC)?.string ?? "").uppercased().contains("CARDIOLOGY"))
+
+        // --- Crash recovery: orphaned RestoreStaging directory is purged & NEVER salvaged as a scan! ---
+        let fakeCrashStaging = await phoneC.restoreStagingURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeCrashStaging, withIntermediateDirectories: true)
+        try Data("partial-bytes".utf8).write(to: fakeCrashStaging.appendingPathComponent("original_r1.jpg"))
+        let recovery = try await phoneC.recoverInterruptedWrites()
+        XCTAssertGreaterThanOrEqual(recovery.removedTempFiles, 1)
+        XCTAssertEqual(recovery.salvagedPageCount, 0, "Incomplete restore staging must NEVER be salvaged as camera scans!")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fakeCrashStaging.path))
+    }
+
+    func testM81RedTeamAllP0BackupRestoreInvariants() async throws {
+        let (phoneA, dirA) = try makeTempRepo()
+        let (phoneB, dirB) = try makeTempRepo()
+        defer {
+            try? FileManager.default.removeItem(at: dirA)
+            try? FileManager.default.removeItem(at: dirB)
+        }
+
+        // 1. P0.4: Cropped scan backed up & restored -> IMMEDIATE PDF export (processedFilename == nil!) MUST NOT reveal cropped secret!
+        let cropJPEG = try renderSyntheticDocumentJPEG(labels: [
+            ("PUBLIC SUMMARY TOP", CGPoint(x: 0.12, y: 0.85), 48),
+            ("SECRET SSN 9998877", CGPoint(x: 0.12, y: 0.18), 48),
+        ])
+        var croppedDoc = try await phoneA.createDocument(title: "Cropped Privacy Test")
+        let (d1, p1) = try await phoneA.appendCapturedPage(to: croppedDoc.id, originalData: cropJPEG)
+        croppedDoc = d1
+        XCTAssertTrue(DocumentMutationEngine.updateCrop(in: &croppedDoc, pageID: p1.id, cropQuad: NormalizedQuad(
+            topLeft: NormalizedPoint(x: 0.0, y: 1.0),
+            topRight: NormalizedPoint(x: 1.0, y: 1.0),
+            bottomRight: NormalizedPoint(x: 1.0, y: 0.52),
+            bottomLeft: NormalizedPoint(x: 0.0, y: 0.52)
+        )))
+        try await phoneA.saveManifest(croppedDoc)
+
+        // Tag `T` named "Medical" on Phone A (for P0.7 locally renamed tag test!)
+        let docAID = croppedDoc.id
+        let (_, sharedTagID): (OrganizationCatalog, UUID) = try await phoneA.mutateOrganizationCatalog { cat in
+            let t = try OrganizationEngine.createOrFindTag(name: "Medical", in: &cat)
+            try OrganizationEngine.toggleTag(t.id, forDocument: docAID, in: &cat)
+            return t.id
+        }
+
+        // P1.10: Seal backup with NFC Unicode password ("café-2027!"), restore with NFD ("cafe\u{0301}-2027!")!
+        let backupURL = dirA.appendingPathComponent("unicode_backup.paperkeep")
+        _ = try await VaultBackupEngine.createBackup(
+            repository: phoneA,
+            destinationURL: backupURL,
+            password: "caf\u{00E9}-2027!",
+            kdfIterations: 100_000
+        )
+
+        // On Phone B: locally rename tag `sharedTagID` from "Medical" -> "Insurance"!
+        _ = try await phoneB.mutateOrganizationCatalog { cat in
+            cat.tagsByID[sharedTagID] = TagRecord(id: sharedTagID, displayName: "Insurance")
+            cat.revision += 1
+        }
+
+        // Restore onto Phone B using NFD decomposed Unicode password!
+        let plan1 = try await VaultBackupEngine.stageAndPlanRestore(
+            archiveURL: backupURL,
+            password: "cafe\u{0301}-2027!",
+            repository: phoneB
+        )
+        let outcome1 = try await VaultBackupEngine.commitRestorePlan(plan1, repository: phoneB)
+        XCTAssertEqual(outcome1.addedCount, 1)
+
+        // Verify P0.7: Phone B's local tag `sharedTagID` MUST STILL be "Insurance", AND restored doc got "Medical" under a fresh UUID!
+        let orgB = await phoneB.loadOrganizationCatalog()
+        XCTAssertEqual(orgB.tagsByID[sharedTagID]?.displayName, "Insurance", "P0.7: Restore must NEVER overwrite a locally renamed tag!")
+        let restoredTags = OrganizationEngine.tags(forDocument: croppedDoc.id, in: orgB)
+        XCTAssertEqual(restoredTags.map(\.displayName), ["Medical"])
+        XCTAssertNotEqual(restoredTags.first?.id, sharedTagID)
+
+        // Verify P0.4: Restored doc has processedFilename == nil, yet IMMEDIATE PDF export renders cropped image without secret!
+        let restoredDoc = try await phoneB.loadDocument(id: croppedDoc.id)
+        XCTAssertNil(restoredDoc.pages[0].processedFilename)
+        let immediatePDF = dirB.appendingPathComponent("immediate_post_restore.pdf")
+        let pdfRes = try await SearchablePDFEngine.exportPDF(document: restoredDoc, repository: phoneB, destinationURL: immediatePDF)
+        XCTAssertEqual(pdfRes.pageCount, 1)
+        // Render PDF page 0 back to a bitmap & run Vision OCR to prove the secret pixels are physically ABSENT!
+        let pdfDoc = try XCTUnwrap(PDFDocument(url: immediatePDF))
+        let pdfPage = try XCTUnwrap(pdfDoc.page(at: 0))
+        let pageBounds = pdfPage.bounds(for: .mediaBox)
+        let scale: CGFloat = 2.0
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: Int(pageBounds.width * scale),
+            height: Int(pageBounds.height * scale),
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: srgb,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(colorSpace: srgb, components: [1, 1, 1, 1])!)
+        ctx.fill(CGRect(x: 0, y: 0, width: pageBounds.width * scale, height: pageBounds.height * scale))
+        ctx.scaleBy(x: scale, y: scale)
+        pdfPage.draw(with: .mediaBox, to: ctx)
+        let rasterized = try XCTUnwrap(ctx.makeImage())
+        let renderedOCR = try LocalOCREngine.recognizeText(cgImage: rasterized, processingRevision: 1)
+        let renderedUpper = renderedOCR.fullText.uppercased()
+        XCTAssertTrue(renderedUpper.contains("PUBLIC"), "Cropped top region must appear in immediate post-restore PDF!")
+        XCTAssertFalse(renderedUpper.contains("9998877"), "P0.4 PRIVACY BLOCKER: Cropped-out secret reappeared in immediate post-restore PDF!")
+
+        // 2. P0.1: Edit primary doc -> restore creates conflict copy C -> EDIT conflict copy C -> restore AGAIN -> C MUST NOT BE OVERWRITTEN!
+        var editedPrimary = try await phoneB.loadDocument(id: croppedDoc.id)
+        editedPrimary.title = "Primary Edited Locally"
+        try await phoneB.saveManifest(editedPrimary)
+
+        let planConflict1 = try await VaultBackupEngine.stageAndPlanRestore(archiveURL: backupURL, password: "caf\u{00E9}-2027!", repository: phoneB)
+        let outConflict1 = try await VaultBackupEngine.commitRestorePlan(planConflict1, repository: phoneB)
+        XCTAssertEqual(outConflict1.conflictCopiesAddedCount, 1)
+        let conflictCopyID = try XCTUnwrap(outConflict1.restoredDocumentIDs.first)
+
+        // Now user edits the deterministic conflict copy C!
+        var editedConflictCopy = try await phoneB.loadDocument(id: conflictCopyID)
+        editedConflictCopy.title = "User Carefully Edited Conflict Copy"
+        try await phoneB.saveManifest(editedConflictCopy)
+
+        // Restore backup AGAIN -> MUST allocate a brand-new UUID and PRESERVE editedConflictCopy untouched!
+        let planConflict2 = try await VaultBackupEngine.stageAndPlanRestore(archiveURL: backupURL, password: "caf\u{00E9}-2027!", repository: phoneB)
+        let outConflict2 = try await VaultBackupEngine.commitRestorePlan(planConflict2, repository: phoneB)
+        XCTAssertEqual(outConflict2.conflictCopiesAddedCount, 1)
+        let secondCopyID = try XCTUnwrap(outConflict2.restoredDocumentIDs.first)
+        XCTAssertNotEqual(secondCopyID, conflictCopyID, "P0.1: Must NEVER overwrite an edited deterministic conflict copy!")
+        let preservedConflictTitle = try await phoneB.loadDocument(id: conflictCopyID).title
+        XCTAssertEqual(preservedConflictTitle, "User Carefully Edited Conflict Copy")
+
+        // 3. P0.3: Crash between document publication and org merge -> startup recovery replays org merge automatically!
+        let orphanFolderID = UUID()
+        let orphanDoc = try await phoneB.createDocument(title: "Mid-Crash Restored Doc")
+        let crashStagingDir = await phoneB.restoreStagingURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let crashPayloadDir = crashStagingDir.appendingPathComponent("payload", isDirectory: true)
+        try FileManager.default.createDirectory(at: crashPayloadDir, withIntermediateDirectories: true)
+        var pendingOrg = OrganizationCatalog.empty
+        pendingOrg.foldersByID[orphanFolderID] = FolderRecord(id: orphanFolderID, name: "Recovered After Crash")
+        pendingOrg.documentFolderAssignments[orphanDoc.id] = orphanFolderID
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        try enc.encode(pendingOrg).write(to: crashPayloadDir.appendingPathComponent("organization.json"))
+        let pendingJournal = VaultRestoreJournal(
+            restoreID: UUID(),
+            backupID: UUID(),
+            startedAt: Date(),
+            phase: .mergingOrganization,
+            committedSourceToDestMap: [orphanDoc.id: orphanDoc.id]
+        )
+        try enc.encode(pendingJournal).write(to: crashStagingDir.appendingPathComponent("restore_journal.json"))
+
+        _ = try await phoneB.recoverInterruptedWrites()
+        let orgAfterCrashRecovery = await phoneB.loadOrganizationCatalog()
+        XCTAssertEqual(orgAfterCrashRecovery.foldersByID[orphanFolderID]?.name, "Recovered After Crash", "P0.3: Startup recovery must finish interrupted org merge!")
+        XCTAssertEqual(orgAfterCrashRecovery.documentFolderAssignments[orphanDoc.id], orphanFolderID)
+
+        // 4. P0.5: Unreadable/corrupt document manifest MUST cause backup to fail loudly (never silently omit scans!)
+        try Data("{broken manifest".utf8).write(to: phoneA.manifestURL(for: croppedDoc.id))
+        do {
+            _ = try await VaultBackupEngine.createBackup(
+                repository: phoneA,
+                destinationURL: dirA.appendingPathComponent("should_fail.paperkeep"),
+                password: "Pass1234!",
+                kdfIterations: 100_000
+            )
+            XCTFail("P0.5: Backup must fail loudly when any document manifest is corrupted!")
+        } catch {
+            // Expected protective error!
+        }
+    }
+
     private func currentPhysicalFootprintMiB() -> Double {
         Self.samplePhysicalFootprintMiB()
     }
