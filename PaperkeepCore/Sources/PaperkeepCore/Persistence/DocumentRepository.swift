@@ -181,7 +181,11 @@ public actor DocumentRepository {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let tmp = dir.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
         do {
+            #if os(iOS)
+            try data.write(to: tmp, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            #else
             try data.write(to: tmp, options: [.atomic])
+            #endif
             if fm.fileExists(atPath: destination.path) {
                 _ = try fm.replaceItemAt(destination, withItemAt: tmp)
             } else {
@@ -269,7 +273,8 @@ public actor DocumentRepository {
         docID: UUID,
         pageID: UUID,
         newOriginalData: Data,
-        fileExtension: String = "jpg"
+        fileExtension: String = "jpg",
+        retainOldAssetsForUndo: Bool = false
     ) throws -> ScanDocument {
         guard !newOriginalData.isEmpty else { throw RepositoryError.invalidImagePayload }
         var doc = try loadDocument(id: docID)
@@ -292,23 +297,48 @@ public actor DocumentRepository {
         doc.updatedAt = Date()
         try saveManifest(doc)
 
-        scheduleRemoveIfUnpinned(oldOrigURL)
-        if let oldProcURL { scheduleRemoveIfUnpinned(oldProcURL) }
+        if !retainOldAssetsForUndo {
+            scheduleRemoveIfUnpinned(oldOrigURL)
+            if let oldProcURL { scheduleRemoveIfUnpinned(oldProcURL) }
+        }
         return doc
     }
 
     /// Delete a page with durable tombstone AND lease-aware deferred file cleanup!
-    public func deletePage(docID: UUID, pageID: UUID) throws -> (ScanDocument, ScannedPage) {
+    /// Pass `retainAssetsForUndo: true` when an in-session Undo stack may restore the page;
+    /// tombstoned assets are automatically purged on next startup by `recoverInterruptedWrites()`.
+    public func deletePage(
+        docID: UUID,
+        pageID: UUID,
+        retainAssetsForUndo: Bool = false
+    ) throws -> (ScanDocument, ScannedPage) {
         var doc = try loadDocument(id: docID)
         guard let removed = DocumentMutationEngine.removePage(in: &doc, pageID: pageID) else {
             throw RepositoryError.pageNotFound(pageID)
         }
         try saveManifest(doc)
-        let pDir = pageDirectory(docID: docID, pageID: pageID)
-        if let files = try? fm.contentsOfDirectory(at: pDir, includingPropertiesForKeys: nil) {
-            for f in files { scheduleRemoveIfUnpinned(f) }
+        if !retainAssetsForUndo {
+            let pDir = pageDirectory(docID: docID, pageID: pageID)
+            if let files = try? fm.contentsOfDirectory(at: pDir, includingPropertiesForKeys: nil) {
+                for f in files { scheduleRemoveIfUnpinned(f) }
+            }
         }
         return (doc, removed)
+    }
+
+    /// Restore an earlier manifest snapshot (e.g. Undo), reconciling tombstones and verifying disk assets exist (P0.2).
+    public func restoreDocumentSnapshot(_ snapshot: ScanDocument) throws -> ScanDocument {
+        var restored = snapshot
+        for page in restored.pages {
+            restored.deletedPageIDs.remove(page.id)
+            let orig = originalFileURL(docID: restored.id, page: page)
+            guard fm.fileExists(atPath: orig.path) else {
+                throw RepositoryError.pageNotFound(page.id)
+            }
+        }
+        restored.updatedAt = Date()
+        try saveManifest(restored)
+        return restored
     }
 
     /// Commit revision-addressed processed JPEG & thumbnail ONLY if page still exists at `expectedRevision` (P0.1).

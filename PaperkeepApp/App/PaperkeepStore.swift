@@ -1,0 +1,633 @@
+import Contacts
+import Foundation
+import PaperkeepCore
+import SwiftUI
+import UIKit
+
+public struct DocumentUndoEntry: Sendable {
+    public let label: String
+    public let snapshot: ScanDocument
+}
+
+/// Central `@MainActor` store coordinating Paperkeep's disk-backed vault,
+/// bounded background image-processing + Vision OCR queue, Undo safety, and 30-day Trash Archive.
+@MainActor
+@Observable
+public final class PaperkeepStore {
+    public private(set) var documents: [ScanDocument] = []
+    public private(set) var trashedDocuments: [ScanDocument] = []
+    public private(set) var isLoaded: Bool = false
+    public private(set) var processingPageIDs: Set<UUID> = []
+    public private(set) var isExporting: Bool = false
+    public private(set) var exportProgress: Double = 0
+    public private(set) var bannerMessage: String?
+    public private(set) var errorMessage: String?
+
+    // Elderly-safe user preferences (swipe-to-delete STRICTLY OFF by default!)
+    public var autoCaptureEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoCaptureEnabled, forKey: Self.autoCaptureKey) }
+    }
+    public var voiceGuidanceEnabled: Bool {
+        didSet { UserDefaults.standard.set(voiceGuidanceEnabled, forKey: Self.voiceGuidanceKey) }
+    }
+    public var swipeToDeleteEnabled: Bool {
+        didSet { UserDefaults.standard.set(swipeToDeleteEnabled, forKey: Self.swipeDeleteKey) }
+    }
+
+    public let repository: DocumentRepository
+    private var undoStacks: [UUID: [DocumentUndoEntry]] = [:]
+    private var processingQueue: [(docID: UUID, pageID: UUID, autoDetectQuad: Bool)] = []
+    private var isProcessingLoopActive = false
+
+    private static let autoCaptureKey = "paperkeep.pref.autoCapture"
+    private static let voiceGuidanceKey = "paperkeep.pref.voiceGuidance"
+    private static let swipeDeleteKey = "paperkeep.pref.swipeToDelete"
+
+    public init(rootURL: URL? = nil) throws {
+        let vaultURL: URL
+        if let rootURL {
+            vaultURL = rootURL
+        } else {
+            let appSupport = try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            )
+            vaultURL = appSupport.appendingPathComponent("PaperkeepVault", isDirectory: true)
+        }
+        self.repository = try DocumentRepository(rootURL: vaultURL)
+
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: Self.autoCaptureKey) == nil {
+            self.autoCaptureEnabled = true
+        } else {
+            self.autoCaptureEnabled = defaults.bool(forKey: Self.autoCaptureKey)
+        }
+        self.voiceGuidanceEnabled = defaults.bool(forKey: Self.voiceGuidanceKey)
+        self.swipeToDeleteEnabled = defaults.bool(forKey: Self.swipeDeleteKey) // Default false!
+    }
+
+    public func bootstrap() async {
+        Self.cleanupStaleTempExports()
+        do {
+            let report = try await repository.recoverInterruptedWrites()
+            try await reloadLists()
+            isLoaded = true
+            if report.salvagedPageCount > 0 {
+                showBanner("Recovered \(report.salvagedPageCount) interrupted page(s) safely.")
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            isLoaded = true
+        }
+    }
+
+    private static func cleanupStaleTempExports() {
+        let exportRoot = FileManager.default.temporaryDirectory.appendingPathComponent("PaperkeepExports", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: exportRoot,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-3600)
+        for item in items {
+            let mod = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if mod < cutoff {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+    }
+
+    public func reloadLists() async throws {
+        self.documents = try await repository.listDocuments(includeTrashed: false)
+        self.trashedDocuments = try await repository.listDocuments(onlyTrashed: true)
+    }
+
+    public func document(id: UUID) -> ScanDocument? {
+        documents.first(where: { $0.id == id }) ?? trashedDocuments.first(where: { $0.id == id })
+    }
+
+    // MARK: - Capture & Creation
+
+    public func createDocument(
+        title: String? = nil,
+        kind: DocumentKind = .document
+    ) async throws -> ScanDocument {
+        let finalTitle = title ?? Self.defaultTitle(for: kind)
+        let doc = try await repository.createDocument(title: finalTitle, kind: kind)
+        try await reloadLists()
+        return doc
+    }
+
+    public func appendCapturedPage(
+        to docID: UUID,
+        jpegData: Data,
+        autoDetectStillQuad: Bool = true,
+        isCardBackSide: Bool = false,
+        looksLikeCard: Bool = false
+    ) async throws -> (ScanDocument, ScannedPage) {
+        let (docAfterAppend, page) = try await repository.appendCapturedPage(
+            to: docID,
+            originalData: jpegData,
+            fileExtension: "jpg",
+            sourceKind: .cameraCapture,
+            isCardBackSide: isCardBackSide
+        )
+        var doc = docAfterAppend
+        if looksLikeCard && doc.pages.count == 1 && doc.kind == .document {
+            doc.kind = .cardDualSided
+            if doc.title.hasPrefix("Scan ") || doc.title.hasPrefix("Document ") {
+                doc.title = Self.defaultTitle(for: .cardDualSided)
+            }
+        }
+        try await repository.saveManifest(doc)
+        try await reloadLists()
+
+        enqueueProcessing(docID: doc.id, pageID: page.id, autoDetectQuad: autoDetectStillQuad)
+        return (doc, doc.pages.first(where: { $0.id == page.id }) ?? page)
+    }
+
+    public func appendImportedPayloads(
+        to existingDocID: UUID? = nil,
+        suggestedTitle: String,
+        payloads: [ImportedPagePayload]
+    ) async throws -> ScanDocument {
+        var doc: ScanDocument
+        if let existingDocID, let found = document(id: existingDocID) {
+            doc = found
+        } else {
+            doc = try await createDocument(title: suggestedTitle, kind: .document)
+        }
+
+        for payload in payloads {
+            let (updated, page) = try await repository.appendCapturedPage(
+                to: doc.id,
+                originalData: payload.data,
+                fileExtension: payload.fileExtension,
+                sourceKind: payload.sourceKind,
+                pixelWidth: payload.pixelWidth ?? 0,
+                pixelHeight: payload.pixelHeight ?? 0,
+                sourcePDFPageIndex: payload.sourcePDFPageIndex
+            )
+            doc = updated
+
+            if let thumb = payload.thumbnailData, payload.sourceKind == .pdfImport {
+                // Save preview thumbnail for imported PDF without rasterizing original vector PDF!
+                let pageDir = repository.pageDirectory(docID: doc.id, pageID: page.id)
+                let thumbName = "thumb_r\(page.edits.processingRevision).jpg"
+                try? thumb.write(to: pageDir.appendingPathComponent(thumbName), options: .atomic)
+                if let idx = doc.pages.firstIndex(where: { $0.id == page.id }) {
+                    doc.pages[idx].thumbnailFilename = thumbName
+                }
+                try await repository.saveManifest(doc)
+                if let txt = payload.embeddedPDFText {
+                    let record = OCRPageRecord(
+                        processingRevision: page.edits.processingRevision,
+                        lines: [OCRLineRecord(text: txt, box: NormalizedRect(x: 0.05, y: 0.05, width: 0.9, height: 0.9), confidence: 1.0)]
+                    )
+                    doc = try await repository.saveOCRRecord(docID: doc.id, pageID: page.id, record: record).document
+                }
+            } else {
+                enqueueProcessing(docID: doc.id, pageID: page.id)
+            }
+        }
+        try await reloadLists()
+        return doc
+    }
+
+    // MARK: - Non-Destructive Editing with Undo
+
+    public func canUndo(docID: UUID) -> Bool {
+        !(undoStacks[docID]?.isEmpty ?? true)
+    }
+
+    public func lastUndoLabel(docID: UUID) -> String? {
+        undoStacks[docID]?.last?.label
+    }
+
+    private func pushUndo(doc: ScanDocument, label: String) {
+        var stack = undoStacks[doc.id] ?? []
+        stack.append(DocumentUndoEntry(label: label, snapshot: doc))
+        if stack.count > 20 { stack.removeFirst() }
+        undoStacks[doc.id] = stack
+    }
+
+    public func undo(docID: UUID) async {
+        guard var stack = undoStacks[docID], let entry = stack.popLast() else { return }
+        undoStacks[docID] = stack
+        do {
+            let restored = try await repository.restoreDocumentSnapshot(entry.snapshot)
+            try await reloadLists()
+            for page in restored.pages where page.sourceKind != .pdfImport && !page.hasFreshOCR {
+                enqueueProcessing(docID: docID, pageID: page.id)
+            }
+            showBanner("Undid \(entry.label.lowercased()).")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func renameDocument(docID: UUID, newTitle: String) async {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var doc = document(id: docID) else { return }
+        pushUndo(doc: doc, label: "Rename")
+        doc.title = trimmed
+        doc.updatedAt = Date()
+        do {
+            try await repository.saveManifest(doc)
+            try await reloadLists()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func rotatePage(docID: UUID, pageID: UUID, clockwise: Bool = true) async {
+        guard var doc = document(id: docID) else { return }
+        pushUndo(doc: doc, label: "Rotate Page")
+        let turns = clockwise ? 1 : 3
+        var changed = false
+        for _ in 0..<turns {
+            if DocumentMutationEngine.rotatePageClockwise(in: &doc, pageID: pageID) {
+                changed = true
+            }
+        }
+        guard changed else { return }
+        do {
+            try await repository.saveManifest(doc)
+            try await reloadLists()
+            enqueueProcessing(docID: docID, pageID: pageID)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func updateEnhancement(docID: UUID, pageID: UUID, preset: EnhancementPreset) async {
+        guard var doc = document(id: docID) else { return }
+        pushUndo(doc: doc, label: "Look Change")
+        guard DocumentMutationEngine.updateEnhancement(in: &doc, pageID: pageID, preset: preset) else { return }
+        do {
+            try await repository.saveManifest(doc)
+            try await reloadLists()
+            enqueueProcessing(docID: docID, pageID: pageID)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func updateCrop(docID: UUID, pageID: UUID, quad: NormalizedQuad) async {
+        guard var doc = document(id: docID) else { return }
+        pushUndo(doc: doc, label: "Crop")
+        guard DocumentMutationEngine.updateCrop(in: &doc, pageID: pageID, cropQuad: quad) else { return }
+        do {
+            try await repository.saveManifest(doc)
+            try await reloadLists()
+            enqueueProcessing(docID: docID, pageID: pageID)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func movePage(docID: UUID, fromIndex: Int, toIndex: Int) async {
+        guard var doc = document(id: docID),
+              doc.pages.indices.contains(fromIndex) else { return }
+        let pageID = doc.pages[fromIndex].id
+        pushUndo(doc: doc, label: "Reorder Pages")
+        guard DocumentMutationEngine.movePage(in: &doc, pageID: pageID, toIndex: toIndex) else { return }
+        do {
+            try await repository.saveManifest(doc)
+            try await reloadLists()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deletePage(docID: UUID, pageID: UUID) async {
+        guard let doc = document(id: docID) else { return }
+        pushUndo(doc: doc, label: "Remove Page")
+        do {
+            _ = try await repository.deletePage(docID: docID, pageID: pageID, retainAssetsForUndo: true)
+            try await reloadLists()
+            showBanner("Page removed. Tap Undo if you need it back.")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func retakePage(docID: UUID, pageID: UUID, newJPEG: Data) async {
+        guard let before = document(id: docID) else { return }
+        pushUndo(doc: before, label: "Retake Page")
+        do {
+            _ = try await repository.retakePage(
+                docID: docID,
+                pageID: pageID,
+                newOriginalData: newJPEG,
+                retainOldAssetsForUndo: true
+            )
+            try await reloadLists()
+            enqueueProcessing(docID: docID, pageID: pageID, autoDetectQuad: true)
+            showBanner("Page retaken.")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func splitBookSpread(docID: UUID, pageID: UUID) async {
+        guard let doc = document(id: docID),
+              let pageIndex = doc.pages.firstIndex(where: { $0.id == pageID }) else { return }
+        let page = doc.pages[pageIndex]
+        let origURL = repository.originalFileURL(docID: docID, page: page)
+        let cropQuad = page.edits.cropQuad
+        let enhancement = page.edits.enhancement
+        do {
+            let splitResult = try await Task.detached(priority: .userInitiated) {
+                try ImageProcessingEngine.splitBookSpreadPage(
+                    originalURL: origURL,
+                    outerQuad: cropQuad,
+                    enhancement: enhancement
+                )
+            }.value
+
+            pushUndo(doc: doc, label: "Split Book Pages")
+            var updated = try await repository.retakePage(docID: docID, pageID: pageID, newOriginalData: splitResult.left.jpegData)
+            let (withRight, rightPage) = try await repository.appendCapturedPage(
+                to: docID,
+                originalData: splitResult.right.jpegData,
+                fileExtension: "jpg",
+                sourceKind: .cameraCapture
+            )
+            updated = withRight
+            // Move the right page right next to the left page!
+            _ = DocumentMutationEngine.movePage(in: &updated, pageID: rightPage.id, toIndex: pageIndex + 1)
+            try await repository.saveManifest(updated)
+            try await reloadLists()
+            enqueueProcessing(docID: docID, pageID: pageID)
+            enqueueProcessing(docID: docID, pageID: rightPage.id)
+            showBanner("Split into 2 separate pages.")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func addSignature(docID: UUID, pageID: UUID, signature: SignaturePlacement) async {
+        guard var doc = document(id: docID) else { return }
+        pushUndo(doc: doc, label: "Add Signature")
+        guard DocumentMutationEngine.addSignature(in: &doc, pageID: pageID, signature: signature) else { return }
+        do {
+            try await repository.saveManifest(doc)
+            try await reloadLists()
+            showBanner("Signature placed.")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func clearSignatures(docID: UUID, pageID: UUID) async {
+        guard var doc = document(id: docID),
+              let idx = doc.pages.firstIndex(where: { $0.id == pageID }) else { return }
+        pushUndo(doc: doc, label: "Remove Signature")
+        doc.pages[idx].edits.signatures.removeAll()
+        doc.updatedAt = Date()
+        do {
+            try await repository.saveManifest(doc)
+            try await reloadLists()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - 30-Day Trash Archive (No Accidental Permanent Deletion!)
+
+    public func moveToTrash(docID: UUID) async {
+        do {
+            _ = try await repository.moveDocumentToTrash(id: docID)
+            try await reloadLists()
+            showBanner("Moved to Trash. Kept safely for 30 days.")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func restoreFromTrash(docID: UUID) async {
+        do {
+            _ = try await repository.restoreDocumentFromTrash(id: docID)
+            try await reloadLists()
+            showBanner("Restored to Recent Scans.")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func permanentlyDelete(docID: UUID) async {
+        do {
+            try await repository.permanentlyDeleteDocument(id: docID)
+            try await reloadLists()
+            showBanner("Permanently removed.")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Export, OCR Copy & Helpers
+
+    public func exportSearchablePDF(
+        docID: UUID,
+        options: PDFExportOptions = PDFExportOptions()
+    ) async throws -> PDFExportResult {
+        guard let doc = document(id: docID) else {
+            throw PDFExportError.emptyDocument
+        }
+        isExporting = true
+        exportProgress = 0
+        defer {
+            isExporting = false
+            exportProgress = 0
+        }
+
+        let safeName = Self.sanitizedFilename(doc.title)
+        let exportDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PaperkeepExports", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let destURL = exportDir.appendingPathComponent("\(safeName).pdf")
+
+        return try await SearchablePDFEngine.exportPDF(
+            document: doc,
+            repository: repository,
+            destinationURL: destURL,
+            options: options,
+            onProgress: { [weak self] done, total in
+                Task { @MainActor [weak self] in
+                    self?.exportProgress = Double(done) / Double(max(1, total))
+                }
+            }
+        )
+    }
+
+    public func fullRecognizedText(for docID: UUID) async -> String {
+        guard let doc = document(id: docID) else { return "" }
+        var sections: [String] = []
+        for page in doc.pages {
+            if let ocr = await repository.loadOCRRecord(docID: doc.id, page: page),
+               ocr.processingRevision == page.edits.processingRevision,
+               !ocr.fullText.isEmpty {
+                sections.append(ocr.fullText)
+            }
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    public func displayImageURL(docID: UUID, page: ScannedPage) -> URL {
+        if let processed = repository.processedFileURL(docID: docID, page: page) {
+            return processed
+        }
+        return repository.originalFileURL(docID: docID, page: page)
+    }
+
+    public func thumbnailURL(docID: UUID, page: ScannedPage) -> URL? {
+        if let thumb = repository.thumbnailFileURL(docID: docID, page: page) {
+            return thumb
+        }
+        if page.sourceKind != .pdfImport {
+            return displayImageURL(docID: docID, page: page)
+        }
+        return nil
+    }
+
+    public func showBanner(_ text: String) {
+        bannerMessage = text
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3.5))
+            if self?.bannerMessage == text {
+                self?.bannerMessage = nil
+            }
+        }
+    }
+
+    public func clearError() {
+        errorMessage = nil
+    }
+
+    // MARK: - Bounded Serial Background Processing + On-Device Vision OCR
+
+    private func enqueueProcessing(docID: UUID, pageID: UUID, autoDetectQuad: Bool = false) {
+        if !processingQueue.contains(where: { $0.docID == docID && $0.pageID == pageID }) {
+            processingQueue.append((docID, pageID, autoDetectQuad))
+        }
+        processingPageIDs.insert(pageID)
+        guard !isProcessingLoopActive else { return }
+        isProcessingLoopActive = true
+        Task { @MainActor [weak self] in
+            await self?.drainProcessingQueue()
+        }
+    }
+
+    private func drainProcessingQueue() async {
+        defer { isProcessingLoopActive = false }
+        while !processingQueue.isEmpty {
+            let job = processingQueue.removeFirst()
+            await processSinglePage(docID: job.docID, pageID: job.pageID, autoDetectQuad: job.autoDetectQuad)
+            processingPageIDs.remove(job.pageID)
+        }
+    }
+
+    private func processSinglePage(docID: UUID, pageID: UUID, autoDetectQuad: Bool) async {
+        guard var doc = try? await repository.loadDocument(id: docID),
+              var page = doc.pages.first(where: { $0.id == pageID }),
+              page.sourceKind != .pdfImport else {
+            return
+        }
+        let origURL = repository.originalFileURL(docID: docID, page: page)
+
+        // P0.1: Run document segmentation directly on the actual upright captured still photo!
+        // Never apply live video-preview quads directly (avoids FOV / aspect-ratio / shutter-lag amputation).
+        if autoDetectQuad && page.edits.cropQuad == .fullFrame {
+            let initialRev = page.edits.processingRevision
+            let stillQuad = await Task.detached(priority: .userInitiated) {
+                LocalOCREngine.detectDocumentQuad(imageURL: origURL)
+            }.value
+            if let stillQuad,
+               var latestDoc = try? await repository.loadDocument(id: docID),
+               let idx = latestDoc.pages.firstIndex(where: { $0.id == pageID }),
+               latestDoc.pages[idx].edits.processingRevision == initialRev {
+                _ = DocumentMutationEngine.updateCrop(in: &latestDoc, pageID: pageID, cropQuad: stillQuad)
+                try? await repository.saveManifest(latestDoc)
+                doc = latestDoc
+                page = latestDoc.pages[idx]
+            }
+        }
+
+        let expectedRevision = page.edits.processingRevision
+        let edits = page.edits
+
+        do {
+            // 1. Perspective crop + rotation + conservative ink-safe enhancement
+            let processed = try await Task.detached(priority: .userInitiated) {
+                try ImageProcessingEngine.processPage(originalURL: origURL, edits: edits)
+            }.value
+
+            let assetCommit = try await repository.saveProcessedAssets(
+                docID: docID,
+                pageID: pageID,
+                expectedRevision: expectedRevision,
+                processedData: processed.jpegData,
+                thumbnailData: processed.thumbnailData,
+                pixelWidth: processed.pixelWidth,
+                pixelHeight: processed.pixelHeight
+            )
+            guard assetCommit.committed,
+                  let updatedPage = assetCommit.document.pages.first(where: { $0.id == pageID }),
+                  let processedURL = repository.processedFileURL(docID: docID, page: updatedPage) else {
+                return
+            }
+
+            // 2. On-device Vision OCR on the freshly rendered processed page!
+            let ocr = try await Task.detached(priority: .utility) {
+                try LocalOCREngine.recognizeText(imageURL: processedURL, processingRevision: expectedRevision)
+            }.value
+
+            let ocrCommit = try await repository.saveOCRRecord(docID: docID, pageID: pageID, record: ocr)
+            if ocrCommit.committed {
+                var freshDoc = ocrCommit.document
+                // Smart, helpful title & metadata extraction for receipts & business cards (first page only, non-intrusive!)
+                if freshDoc.pages.first?.id == pageID {
+                    if let receipt = DocumentMutationEngine.extractReceiptInfo(from: ocr.fullText) {
+                        freshDoc.receiptInfo = receipt
+                        if freshDoc.kind == .document { freshDoc.kind = .receipt }
+                        if freshDoc.title.hasPrefix("Scan ") || freshDoc.title.hasPrefix("Document ") {
+                            let merchant = (receipt.merchant ?? "Store").prefix(24)
+                            freshDoc.title = "\(merchant) Receipt"
+                        }
+                    } else if let contact = DocumentMutationEngine.extractContactInfo(from: ocr.fullText) {
+                        freshDoc.contactInfo = contact
+                        if freshDoc.kind == .document { freshDoc.kind = .businessCard }
+                    }
+                    try? await repository.saveManifest(freshDoc)
+                }
+            }
+            try? await reloadLists()
+        } catch {
+            // Silently tolerate cancelled/deleted mid-flight jobs; never crash UI!
+        }
+    }
+
+    private static func defaultTitle(for kind: DocumentKind) -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MMM d"
+        let dateStr = fmt.string(from: Date())
+        switch kind {
+        case .document: return "Document — \(dateStr)"
+        case .cardDualSided: return "ID Card — \(dateStr)"
+        case .receipt: return "Receipt — \(dateStr)"
+        case .bookSpread: return "Book Pages — \(dateStr)"
+        case .businessCard: return "Business Card — \(dateStr)"
+        case .whiteboard: return "Notes — \(dateStr)"
+        }
+    }
+
+    private static func sanitizedFilename(_ raw: String) -> String {
+        let cleaned = raw
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Paperkeep-Scan" : cleaned
+    }
+}

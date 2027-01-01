@@ -143,6 +143,31 @@ public enum LocalOCREngine {
         return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
     }
 
+    /// Detect the exact document quadrilateral directly on the upright still image (P0.1).
+    /// Eliminates video-preview vs still-photo FOV, aspect-ratio, EXIF, and shutter-lag drift.
+    /// Returns `nil` when no confident document boundary is found so callers safely preserve the full frame.
+    public static func detectDocumentQuad(imageURL: URL, maxLongEdge: Int = 1400) -> NormalizedQuad? {
+        guard let uprightCG = loadBoundedUprightCGImage(url: imageURL, maxLongEdge: maxLongEdge) else {
+            return nil
+        }
+        let handler = VNImageRequestHandler(cgImage: uprightCG, orientation: .up, options: [:])
+        let segRequest = VNDetectDocumentSegmentationRequest()
+        if (try? handler.perform([segRequest])) != nil,
+           let obs = segRequest.results?.first,
+           obs.confidence >= 0.72 {
+            let quad = NormalizedQuad(
+                topLeft: NormalizedPoint(x: obs.topLeft.x, y: obs.topLeft.y),
+                topRight: NormalizedPoint(x: obs.topRight.x, y: obs.topRight.y),
+                bottomRight: NormalizedPoint(x: obs.bottomRight.x, y: obs.bottomRight.y),
+                bottomLeft: NormalizedPoint(x: obs.bottomLeft.x, y: obs.bottomLeft.y)
+            )
+            if CoordinateMath.quadArea(quad) >= 0.14 {
+                return quad
+            }
+        }
+        return nil
+    }
+
     /// Re-encode a bounded upright CGImage to an in-memory JPEG DataProvider so CGPDFContext
     /// streams compressed `/DCTDecode` bytes straight to disk instead of pinning huge RGBA buffers in RAM!
     public static func makePDFStreamableJPEGImage(url: URL, maxLongEdge: Int, quality: Double) -> CGImage? {
