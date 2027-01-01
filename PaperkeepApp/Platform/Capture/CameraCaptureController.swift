@@ -477,43 +477,67 @@ private final class CaptureSessionWorker: NSObject, AVCaptureVideoDataOutputSamp
         }
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        // Landscape pixel buffer rotated 90° CW (.right) -> upright portrait width = buffer height, height = buffer width
+        let bufW = Double(CVPixelBufferGetWidth(pixelBuffer))
+        let bufH = Double(CVPixelBufferGetHeight(pixelBuffer))
+        let portraitAspect = (bufW > 0 && bufH > 0) ? (bufH / bufW) : 0.75
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
 
         let segRequest = VNDetectDocumentSegmentationRequest()
         do {
             try handler.perform([segRequest])
-            if let obs = segRequest.results?.first {
-                let quad = NormalizedQuad(
+            if let obs = segRequest.results?.first, obs.confidence >= 0.72 {
+                let raw = NormalizedQuad(
                     topLeft: NormalizedPoint(x: obs.topLeft.x, y: obs.topLeft.y),
                     topRight: NormalizedPoint(x: obs.topRight.x, y: obs.topRight.y),
                     bottomRight: NormalizedPoint(x: obs.bottomRight.x, y: obs.bottomRight.y),
                     bottomLeft: NormalizedPoint(x: obs.bottomLeft.x, y: obs.bottomLeft.y)
                 )
-                onFrameAnalyzed?(quad, Double(obs.confidence), 0.85)
-                return
+                if let clean = CoordinateMath.validateAndRegularizeQuad(
+                    raw,
+                    imageAspect: portraitAspect,
+                    minArea: 0.14,
+                    maxCornerAngleDeviationDegrees: 20.0,
+                    maxOppositeSideRatio: 1.28,
+                    outwardPadding: 0.015
+                ) {
+                    onFrameAnalyzed?(clean, Double(obs.confidence), 0.85)
+                    return
+                }
             }
         } catch {
-            // Fall through to lightweight rectangle detector
+            // Fall through to strict rectangular detector
         }
 
         let rectRequest = VNDetectRectanglesRequest()
         rectRequest.maximumObservations = 1
-        rectRequest.minimumConfidence = 0.65
-        rectRequest.minimumAspectRatio = 0.3
-        rectRequest.minimumSize = 0.2
+        rectRequest.minimumConfidence = 0.70
+        rectRequest.minimumAspectRatio = 0.32
+        rectRequest.maximumAspectRatio = 1.0
+        rectRequest.quadratureTolerance = 16.0
+        rectRequest.minimumSize = 0.22
         do {
             try handler.perform([rectRequest])
             if let obs = rectRequest.results?.first {
-                let quad = NormalizedQuad(
+                let raw = NormalizedQuad(
                     topLeft: NormalizedPoint(x: obs.topLeft.x, y: obs.topLeft.y),
                     topRight: NormalizedPoint(x: obs.topRight.x, y: obs.topRight.y),
                     bottomRight: NormalizedPoint(x: obs.bottomRight.x, y: obs.bottomRight.y),
                     bottomLeft: NormalizedPoint(x: obs.bottomLeft.x, y: obs.bottomLeft.y)
                 )
-                onFrameAnalyzed?(quad, Double(obs.confidence), 0.80)
-            } else {
-                onFrameAnalyzed?(nil, 0.0, 0.80)
+                if let clean = CoordinateMath.validateAndRegularizeQuad(
+                    raw,
+                    imageAspect: portraitAspect,
+                    minArea: 0.14,
+                    maxCornerAngleDeviationDegrees: 20.0,
+                    maxOppositeSideRatio: 1.28,
+                    outwardPadding: 0.015
+                ) {
+                    onFrameAnalyzed?(clean, Double(obs.confidence), 0.82)
+                    return
+                }
             }
+            onFrameAnalyzed?(nil, 0.0, 0.80)
         } catch {
             onFrameAnalyzed?(nil, 0.0, 0.80)
         }
@@ -539,21 +563,35 @@ private final class CaptureSessionWorker: NSObject, AVCaptureVideoDataOutputSamp
     }
 }
 
-// MARK: - SwiftUI Camera Preview Layer
+// MARK: - SwiftUI Camera Preview Layer (Pixel-Locked 4:3 Viewfinder + Hardware Quad Overlay)
 
 public struct CameraPreviewView: UIViewRepresentable {
     public let session: AVCaptureSession
+    public var detectedQuad: NormalizedQuad?
+    public var stabilityProgress: Double
+    public var reduceMotion: Bool
     public var onTapToFocus: ((CGPoint) -> Void)?
 
-    public init(session: AVCaptureSession, onTapToFocus: ((CGPoint) -> Void)? = nil) {
+    public init(
+        session: AVCaptureSession,
+        detectedQuad: NormalizedQuad? = nil,
+        stabilityProgress: Double = 0,
+        reduceMotion: Bool = false,
+        onTapToFocus: ((CGPoint) -> Void)? = nil
+    ) {
         self.session = session
+        self.detectedQuad = detectedQuad
+        self.stabilityProgress = stabilityProgress
+        self.reduceMotion = reduceMotion
         self.onTapToFocus = onTapToFocus
     }
 
     public func makeUIView(context: Context) -> PreviewContainerView {
         let view = PreviewContainerView()
+        view.backgroundColor = .black
         view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
+        // True 4:3 matte viewfinder (like Apple Camera Photo mode): 100% of what you see is what gets captured!
+        view.previewLayer.videoGravity = .resizeAspect
         view.onTapDevicePoint = onTapToFocus
         return view
     }
@@ -561,6 +599,7 @@ public struct CameraPreviewView: UIViewRepresentable {
     public func updateUIView(_ uiView: PreviewContainerView, context: Context) {
         uiView.previewLayer.session = session
         uiView.onTapDevicePoint = onTapToFocus
+        uiView.updateOverlay(quad: detectedQuad, stabilityProgress: stabilityProgress, reduceMotion: reduceMotion)
     }
 
     public final class PreviewContainerView: UIView {
@@ -568,14 +607,89 @@ public struct CameraPreviewView: UIViewRepresentable {
         public var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
         public var onTapDevicePoint: ((CGPoint) -> Void)?
 
+        private let quadShapeLayer = CAShapeLayer()
+        private let cornersLayer = CAShapeLayer()
+        private var lastQuad: NormalizedQuad?
+        private var lastProgress: Double = 0
+
         override public init(frame: CGRect) {
             super.init(frame: frame)
             let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
             addGestureRecognizer(tap)
+
+            let gold = UIColor(red: 0.902, green: 0.663, blue: 0.302, alpha: 1.0)
+            quadShapeLayer.strokeColor = gold.cgColor
+            quadShapeLayer.fillColor = gold.withAlphaComponent(0.16).cgColor
+            quadShapeLayer.lineWidth = 3.5
+            quadShapeLayer.lineJoin = .round
+            quadShapeLayer.lineCap = .round
+            layer.addSublayer(quadShapeLayer)
+
+            cornersLayer.fillColor = gold.cgColor
+            cornersLayer.strokeColor = UIColor.white.cgColor
+            cornersLayer.lineWidth = 2.0
+            layer.addSublayer(cornersLayer)
         }
 
         required init?(coder: NSCoder) {
             fatalError("init(coder:) has not been implemented")
+        }
+
+        override public func layoutSubviews() {
+            super.layoutSubviews()
+            quadShapeLayer.frame = bounds
+            cornersLayer.frame = bounds
+            updateOverlay(quad: lastQuad, stabilityProgress: lastProgress, reduceMotion: true)
+        }
+
+        public func updateOverlay(quad: NormalizedQuad?, stabilityProgress: Double, reduceMotion: Bool) {
+            lastQuad = quad
+            lastProgress = stabilityProgress
+            guard let quad, bounds.width > 0, bounds.height > 0 else {
+                quadShapeLayer.path = nil
+                cornersLayer.path = nil
+                return
+            }
+
+            // Exact Apple hardware mapping: Vision upright portrait -> AVFoundation captureDevicePoint -> preview layer points!
+            let layerPts = quad.points.map { pt in
+                let devPt = CoordinateMath.visionPortraitToCaptureDevicePoint(pt)
+                return previewLayer.layerPointConverted(fromCaptureDevicePoint: devPt)
+            }
+
+            let polyPath = UIBezierPath()
+            polyPath.move(to: layerPts[0])
+            polyPath.addLine(to: layerPts[1])
+            polyPath.addLine(to: layerPts[2])
+            polyPath.addLine(to: layerPts[3])
+            polyPath.close()
+
+            let dotsPath = UIBezierPath()
+            for p in layerPts {
+                dotsPath.append(UIBezierPath(ovalIn: CGRect(x: p.x - 6, y: p.y - 6, width: 12, height: 12)))
+            }
+
+            let gold = UIColor(red: 0.902, green: 0.663, blue: 0.302, alpha: 1.0)
+            let fillAlpha = CGFloat(0.12 + min(1.0, max(0.0, stabilityProgress)) * 0.14)
+
+            if reduceMotion || quadShapeLayer.path == nil {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                quadShapeLayer.path = polyPath.cgPath
+                quadShapeLayer.fillColor = gold.withAlphaComponent(fillAlpha).cgColor
+                cornersLayer.path = dotsPath.cgPath
+                CATransaction.commit()
+            } else {
+                let anim = CABasicAnimation(keyPath: "path")
+                anim.fromValue = quadShapeLayer.presentation()?.path ?? quadShapeLayer.path
+                anim.toValue = polyPath.cgPath
+                anim.duration = 0.14
+                anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                quadShapeLayer.add(anim, forKey: "quadPath")
+                quadShapeLayer.path = polyPath.cgPath
+                quadShapeLayer.fillColor = gold.withAlphaComponent(fillAlpha).cgColor
+                cornersLayer.path = dotsPath.cgPath
+            }
         }
 
         @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {

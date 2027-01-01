@@ -50,10 +50,13 @@ public struct CameraScanView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // 1. Live Camera Feed OR Simulator Demo Studio Stage
+            // 1. Live 4:3 Pixel-Locked Camera Feed + Hardware Golden Quad Overlay OR Simulator Studio Stage
             if camera.authorizationState == .authorized && camera.isHardwareCameraAvailable {
                 CameraPreviewView(
                     session: camera.previewSession,
+                    detectedQuad: camera.isRunning ? camera.detectedQuad : nil,
+                    stabilityProgress: camera.stabilityProgress,
+                    reduceMotion: reduceMotion,
                     onTapToFocus: { devicePoint in
                         camera.focus(atDevicePoint: devicePoint)
                     }
@@ -63,17 +66,6 @@ public struct CameraScanView: View {
                 cameraPermissionDeniedView
             } else {
                 simulatorPreviewStage
-            }
-
-            // 2. Breathing Warm-Gold Document Quadrilateral Overlay
-            if let quad = camera.detectedQuad, camera.isRunning {
-                DocumentQuadOverlay(
-                    quad: quad,
-                    stabilityProgress: camera.stabilityProgress,
-                    reduceMotion: reduceMotion
-                )
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
             }
 
             // 3. Soft White Shutter Flash (disabled under Reduce Motion)
@@ -227,7 +219,7 @@ public struct CameraScanView: View {
             return "Saving page…"
         }
         if !camera.isHardwareCameraAvailable {
-            return "Tap the big white button to scan a sample page"
+            return "Hold still — or tap the big button"
         }
         if retakePageID != nil {
             return "Line up the page to retake"
@@ -526,54 +518,6 @@ public struct CameraScanView: View {
                 try? await Task.sleep(for: .milliseconds(220))
                 stackPulse = false
             }
-        }
-    }
-}
-
-// MARK: - Breathing Warm-Gold Document Quadrilateral Overlay
-
-private struct DocumentQuadOverlay: View {
-    let quad: NormalizedQuad
-    let stabilityProgress: Double
-    let reduceMotion: Bool
-
-    var body: some View {
-        GeometryReader { geo in
-            let pts = mappedPoints(in: geo.size)
-            ZStack {
-                Path { path in
-                    path.move(to: pts[0])
-                    path.addLine(to: pts[1])
-                    path.addLine(to: pts[2])
-                    path.addLine(to: pts[3])
-                    path.closeSubpath()
-                }
-                .fill(PaperkeepTheme.goldWash.opacity(0.6 + stabilityProgress * 0.4))
-
-                Path { path in
-                    path.move(to: pts[0])
-                    path.addLine(to: pts[1])
-                    path.addLine(to: pts[2])
-                    path.addLine(to: pts[3])
-                    path.closeSubpath()
-                }
-                .stroke(PaperkeepTheme.warmGold, style: StrokeStyle(lineWidth: 3.5, lineJoin: .round))
-
-                ForEach(0..<4, id: \.self) { idx in
-                    Circle()
-                        .fill(PaperkeepTheme.warmGold)
-                        .frame(width: 12, height: 12)
-                        .position(pts[idx])
-                }
-            }
-            .animation(PaperkeepTheme.quadLockAnimation(reduceMotion: reduceMotion), value: quad)
-        }
-    }
-
-    private func mappedPoints(in size: CGSize) -> [CGPoint] {
-        // Vision bottom-left (0...1) -> SwiftUI top-left points
-        [quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft].map { p in
-            CGPoint(x: p.x * size.width, y: (1.0 - p.y) * size.height)
         }
     }
 }

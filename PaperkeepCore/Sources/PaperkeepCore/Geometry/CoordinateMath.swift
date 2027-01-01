@@ -157,4 +157,141 @@ public enum CoordinateMath {
         let right = NormalizedQuad(topLeft: topMid, topRight: q.topRight, bottomRight: q.bottomRight, bottomLeft: botMid)
         return (left, right)
     }
+
+    // MARK: - Hardware Preview Coordinate Mapping & Anti-Skew Geometric Regularization
+
+    /// Convert a portrait upright Vision normalized point (bottom-left origin, `orientation: .right` on back camera)
+    /// into AVFoundation `captureDevicePoint` (landscape sensor top-left origin) for exact pixel-locked
+    /// `AVCaptureVideoPreviewLayer.layerPointConverted(fromCaptureDevicePoint:)`.
+    public static func visionPortraitToCaptureDevicePoint(_ p: NormalizedPoint) -> CGPoint {
+        CGPoint(x: 1.0 - p.y, y: 1.0 - p.x)
+    }
+
+    /// Canonically sort any 4 corner points into `[topLeft, topRight, bottomRight, bottomLeft]` in Vision bottom-left space.
+    public static func canonicalOrder(_ q: NormalizedQuad) -> NormalizedQuad {
+        let byY = q.points.sorted { $0.y > $1.y }
+        let topTwo = Array(byY.prefix(2)).sorted { $0.x < $1.x }
+        let botTwo = Array(byY.suffix(2)).sorted { $0.x < $1.x }
+        return NormalizedQuad(
+            topLeft: topTwo[0],
+            topRight: topTwo[1],
+            bottomRight: botTwo[1],
+            bottomLeft: botTwo[0]
+        )
+    }
+
+    /// Validate a detected document quad in true pixel-aspect space (`imageAspect = width / height`, e.g. `0.75` for 3:4 portrait),
+    /// rejecting wildly skewed/unequal polygons (common on monitors & curved books), snapping nearly perpendicular detections
+    /// into crisp symmetrical rectangles, and expanding slightly outward (`outwardPadding`) so page edges are never cut off.
+    public static func validateAndRegularizeQuad(
+        _ raw: NormalizedQuad,
+        imageAspect: Double = 0.75,
+        minArea: Double = 0.14,
+        maxCornerAngleDeviationDegrees: Double = 22.0,
+        maxOppositeSideRatio: Double = 1.30,
+        outwardPadding: Double = 0.015
+    ) -> NormalizedQuad? {
+        let ordered = canonicalOrder(raw)
+        guard quadArea(ordered) >= minArea else { return nil }
+
+        let aspect = max(0.25, min(4.0, imageAspect))
+        // Convert to aspect-accurate physical 2D vectors (y in 0...1, x in 0...aspect)
+        let pts: [CGPoint] = ordered.points.map { CGPoint(x: $0.x * aspect, y: $0.y) }
+
+        // 1. Verify strict convexity (consistent cross-product sign around loop)
+        var sign: Double = 0
+        for i in 0..<4 {
+            let a = pts[i]
+            let b = pts[(i + 1) % 4]
+            let c = pts[(i + 2) % 4]
+            let cross = Double((b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x))
+            if abs(cross) < 1e-6 { return nil }
+            if sign == 0 {
+                sign = cross > 0 ? 1 : -1
+            } else if (cross > 0 ? 1.0 : -1.0) != sign {
+                return nil
+            }
+        }
+
+        // 2. Measure true edge lengths & interior corner angles in aspect-accurate space
+        let topLen = hypot(Double(pts[1].x - pts[0].x), Double(pts[1].y - pts[0].y))
+        let rightLen = hypot(Double(pts[2].x - pts[1].x), Double(pts[2].y - pts[1].y))
+        let botLen = hypot(Double(pts[3].x - pts[2].x), Double(pts[3].y - pts[2].y))
+        let leftLen = hypot(Double(pts[0].x - pts[3].x), Double(pts[0].y - pts[3].y))
+
+        guard min(topLen, rightLen, botLen, leftLen) > 0.08 else { return nil }
+
+        let horizRatio = max(topLen, botLen) / min(topLen, botLen)
+        let vertRatio = max(leftLen, rightLen) / min(leftLen, rightLen)
+        guard horizRatio <= maxOppositeSideRatio, vertRatio <= maxOppositeSideRatio else {
+            return nil
+        }
+
+        var maxAngleDev = 0.0
+        for i in 0..<4 {
+            let prev = pts[(i + 3) % 4]
+            let curr = pts[i]
+            let next = pts[(i + 1) % 4]
+            let v1x = Double(prev.x - curr.x), v1y = Double(prev.y - curr.y)
+            let v2x = Double(next.x - curr.x), v2y = Double(next.y - curr.y)
+            let denom = max(1e-9, hypot(v1x, v1y) * hypot(v2x, v2y))
+            let cosTheta = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / denom))
+            let angleDeg = acos(cosTheta) * 180.0 / .pi
+            maxAngleDev = max(maxAngleDev, abs(angleDeg - 90.0))
+        }
+        guard maxAngleDev <= maxCornerAngleDeviationDegrees else {
+            return nil
+        }
+
+        // 3. When camera is held nearly perpendicular (<=10 deg corner deviation & <=12% side difference),
+        //    snap cleanly to a true oriented rectangle (preserving slight roll angle!) so the frame never looks crooked!
+        var finalPts = pts
+        if maxAngleDev <= 10.5 && horizRatio <= 1.14 && vertRatio <= 1.14 {
+            let cx = pts.map { Double($0.x) }.reduce(0, +) / 4.0
+            let cy = pts.map { Double($0.y) }.reduce(0, +) / 4.0
+            // Average horizontal unit axis from top & bottom edges
+            let hx = (Double(pts[1].x - pts[0].x) + Double(pts[2].x - pts[3].x)) * 0.5
+            let hy = (Double(pts[1].y - pts[0].y) + Double(pts[2].y - pts[3].y)) * 0.5
+            let hMag = max(1e-9, hypot(hx, hy))
+            let ux = hx / hMag
+            let uy = hy / hMag
+            // Exact perpendicular upward unit axis (90 deg CCW from right-pointing u)
+            let vx = -uy
+            let vy = ux
+
+            let halfW = ((topLen + botLen) * 0.25)
+            let halfH = ((leftLen + rightLen) * 0.25)
+
+            finalPts = [
+                CGPoint(x: cx - ux * halfW + vx * halfH, y: cy - uy * halfW + vy * halfH), // topLeft
+                CGPoint(x: cx + ux * halfW + vx * halfH, y: cy + uy * halfW + vy * halfH), // topRight
+                CGPoint(x: cx + ux * halfW - vx * halfH, y: cy + uy * halfW - vy * halfH), // bottomRight
+                CGPoint(x: cx - ux * halfW - vx * halfH, y: cy - uy * halfW - vy * halfH), // bottomLeft
+            ]
+        }
+
+        // 4. Gentle outward safety padding from centroid so text near margins is NEVER clipped!
+        if outwardPadding > 0 {
+            let cx = finalPts.map { Double($0.x) }.reduce(0, +) / 4.0
+            let cy = finalPts.map { Double($0.y) }.reduce(0, +) / 4.0
+            let scale = 1.0 + outwardPadding * 2.0
+            finalPts = finalPts.map { p in
+                CGPoint(x: cx + (Double(p.x) - cx) * scale, y: cy + (Double(p.y) - cy) * scale)
+            }
+        }
+
+        // Convert back to clamped Vision normalized 0...1 coordinates
+        let normPts = finalPts.map { p in
+            NormalizedPoint(
+                x: min(1.0, max(0.0, Double(p.x) / aspect)),
+                y: min(1.0, max(0.0, Double(p.y)))
+            )
+        }
+        return canonicalOrder(NormalizedQuad(
+            topLeft: normPts[0],
+            topRight: normPts[1],
+            bottomRight: normPts[2],
+            bottomLeft: normPts[3]
+        ))
+    }
 }

@@ -86,6 +86,50 @@ final class PaperkeepCoreTests: XCTestCase {
         XCTAssertGreaterThan(cards.front.minY, cards.back!.maxY)
     }
 
+    func testQuadValidationRejectsSkewedPolygonsAndRegularizesPerpendicularRectangles() {
+        // 1. Hardware AVFoundation captureDevicePoint mapping for portrait back camera (.right)
+        let tl = CoordinateMath.visionPortraitToCaptureDevicePoint(NormalizedPoint(x: 0, y: 1))
+        let tr = CoordinateMath.visionPortraitToCaptureDevicePoint(NormalizedPoint(x: 1, y: 1))
+        let br = CoordinateMath.visionPortraitToCaptureDevicePoint(NormalizedPoint(x: 1, y: 0))
+        let bl = CoordinateMath.visionPortraitToCaptureDevicePoint(NormalizedPoint(x: 0, y: 0))
+        XCTAssertEqual(tl.x, 0, accuracy: 0.001); XCTAssertEqual(tl.y, 1, accuracy: 0.001)
+        XCTAssertEqual(tr.x, 0, accuracy: 0.001); XCTAssertEqual(tr.y, 0, accuracy: 0.001)
+        XCTAssertEqual(br.x, 1, accuracy: 0.001); XCTAssertEqual(br.y, 0, accuracy: 0.001)
+        XCTAssertEqual(bl.x, 1, accuracy: 0.001); XCTAssertEqual(bl.y, 1, accuracy: 0.001)
+
+        // 2. Wildly skewed unequal kite/trapezoid (like a bad monitor/book segmentation) MUST BE REJECTED!
+        let skewedKite = NormalizedQuad(
+            topLeft: NormalizedPoint(x: 0.10, y: 0.88),
+            topRight: NormalizedPoint(x: 0.72, y: 0.92),
+            bottomRight: NormalizedPoint(x: 0.95, y: 0.25),
+            bottomLeft: NormalizedPoint(x: 0.28, y: 0.12)
+        )
+        XCTAssertNil(
+            CoordinateMath.validateAndRegularizeQuad(skewedKite, imageAspect: 0.75),
+            "Skewed unequal polygon must be rejected so it never cuts off part of a screen or book!"
+        )
+
+        // 3. Slightly noisy perpendicular rectangle MUST snap cleanly into a crisp 90-deg rectangle with outward safety margin!
+        let noisyPerp = NormalizedQuad(
+            topLeft: NormalizedPoint(x: 0.14, y: 0.84),
+            topRight: NormalizedPoint(x: 0.87, y: 0.85),
+            bottomRight: NormalizedPoint(x: 0.86, y: 0.16),
+            bottomLeft: NormalizedPoint(x: 0.15, y: 0.15)
+        )
+        guard let clean = CoordinateMath.validateAndRegularizeQuad(noisyPerp, imageAspect: 0.75, outwardPadding: 0.015) else {
+            return XCTFail("Expected clean perpendicular quad to validate")
+        }
+        // Opposite edges must now be virtually equal (clean symmetrical rectangle!)
+        let topW = hypot((clean.topRight.x - clean.topLeft.x) * 0.75, clean.topRight.y - clean.topLeft.y)
+        let botW = hypot((clean.bottomRight.x - clean.bottomLeft.x) * 0.75, clean.bottomRight.y - clean.bottomLeft.y)
+        let leftH = hypot((clean.topLeft.x - clean.bottomLeft.x) * 0.75, clean.topLeft.y - clean.bottomLeft.y)
+        let rightH = hypot((clean.topRight.x - clean.bottomRight.x) * 0.75, clean.topRight.y - clean.bottomRight.y)
+        XCTAssertEqual(topW, botW, accuracy: 0.005)
+        XCTAssertEqual(leftH, rightH, accuracy: 0.005)
+        // Outward safety margin ensures it expands slightly rather than slicing into the text!
+        XCTAssertGreaterThan(CoordinateMath.quadArea(clean), CoordinateMath.quadArea(noisyPerp))
+    }
+
     // MARK: - 2. Elderly-First Capture Policy (Tremor Tolerance, Escape & Duplicate Prevention)
 
     func testCapturePolicyTremorToleranceManualEscapeAndDuplicateBlock() {

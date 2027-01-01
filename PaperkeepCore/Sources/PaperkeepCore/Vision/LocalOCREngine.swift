@@ -145,26 +145,67 @@ public enum LocalOCREngine {
 
     /// Detect the exact document quadrilateral directly on the upright still image (P0.1).
     /// Eliminates video-preview vs still-photo FOV, aspect-ratio, EXIF, and shutter-lag drift.
-    /// Returns `nil` when no confident document boundary is found so callers safely preserve the full frame.
+    /// Uses dual-detector validation (`VNDetectDocumentSegmentationRequest` + strict rectangular
+    /// `VNDetectRectanglesRequest` fallback) and `CoordinateMath.validateAndRegularizeQuad` with
+    /// outward safety padding so skewed detections NEVER cut off part of a book or screen.
+    /// Returns `nil` when uncertain so callers safely preserve the full frame.
     public static func detectDocumentQuad(imageURL: URL, maxLongEdge: Int = 1400) -> NormalizedQuad? {
         guard let uprightCG = loadBoundedUprightCGImage(url: imageURL, maxLongEdge: maxLongEdge) else {
             return nil
         }
+        let imageAspect = Double(uprightCG.width) / Double(max(1, uprightCG.height))
         let handler = VNImageRequestHandler(cgImage: uprightCG, orientation: .up, options: [:])
+
         let segRequest = VNDetectDocumentSegmentationRequest()
         if (try? handler.perform([segRequest])) != nil,
            let obs = segRequest.results?.first,
-           obs.confidence >= 0.72 {
-            let quad = NormalizedQuad(
+           obs.confidence >= 0.78 {
+            let raw = NormalizedQuad(
                 topLeft: NormalizedPoint(x: obs.topLeft.x, y: obs.topLeft.y),
                 topRight: NormalizedPoint(x: obs.topRight.x, y: obs.topRight.y),
                 bottomRight: NormalizedPoint(x: obs.bottomRight.x, y: obs.bottomRight.y),
                 bottomLeft: NormalizedPoint(x: obs.bottomLeft.x, y: obs.bottomLeft.y)
             )
-            if CoordinateMath.quadArea(quad) >= 0.14 {
-                return quad
+            if let clean = CoordinateMath.validateAndRegularizeQuad(
+                raw,
+                imageAspect: imageAspect,
+                minArea: 0.16,
+                maxCornerAngleDeviationDegrees: 18.0,
+                maxOppositeSideRatio: 1.25,
+                outwardPadding: 0.02
+            ) {
+                return clean
             }
         }
+
+        // Strict rectangular fallback (handles computer monitors & open book spreads much more cleanly!)
+        let rectRequest = VNDetectRectanglesRequest()
+        rectRequest.maximumObservations = 1
+        rectRequest.minimumConfidence = 0.75
+        rectRequest.minimumAspectRatio = 0.35
+        rectRequest.maximumAspectRatio = 1.0
+        rectRequest.quadratureTolerance = 16.0
+        rectRequest.minimumSize = 0.25
+        if (try? handler.perform([rectRequest])) != nil,
+           let obs = rectRequest.results?.first {
+            let raw = NormalizedQuad(
+                topLeft: NormalizedPoint(x: obs.topLeft.x, y: obs.topLeft.y),
+                topRight: NormalizedPoint(x: obs.topRight.x, y: obs.topRight.y),
+                bottomRight: NormalizedPoint(x: obs.bottomRight.x, y: obs.bottomRight.y),
+                bottomLeft: NormalizedPoint(x: obs.bottomLeft.x, y: obs.bottomLeft.y)
+            )
+            if let clean = CoordinateMath.validateAndRegularizeQuad(
+                raw,
+                imageAspect: imageAspect,
+                minArea: 0.16,
+                maxCornerAngleDeviationDegrees: 18.0,
+                maxOppositeSideRatio: 1.25,
+                outwardPadding: 0.02
+            ) {
+                return clean
+            }
+        }
+
         return nil
     }
 
