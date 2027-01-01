@@ -187,15 +187,18 @@ public actor DocumentRepository {
         var active: [ScanDocument] = []
         var trashedCount = 0
         for dir in entries {
-            let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard let dirUUID = UUID(uuidString: dir.lastPathComponent) else { continue }
+            let isDir = (try dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             guard isDir else { continue }
-            guard UUID(uuidString: dir.lastPathComponent) != nil else { continue }
             let mURL = dir.appendingPathComponent("manifest.json")
             guard fm.fileExists(atPath: mURL.path) else {
                 throw RepositoryError.ioFailure("A scan folder (\(dir.lastPathComponent)) is missing its manifest and cannot be safely backed up.")
             }
             let data = try Data(contentsOf: mURL)
             let doc = try decoder.decode(ScanDocument.self, from: data)
+            guard doc.id == dirUUID else {
+                throw RepositoryError.ioFailure("Scan manifest identity does not match its storage directory (\(dir.lastPathComponent)).")
+            }
             if doc.isTrashed {
                 trashedCount += 1
             } else {
@@ -648,6 +651,15 @@ public actor DocumentRepository {
     public func loadOrganizationCatalogWithStatus() -> OrganizationLoadResult {
         let url = organizationURL
         guard fm.fileExists(atPath: url.path) else {
+            // M8.1 P0.5: If primary is missing yet a valid last-good mirror exists, recover it instead of returning empty!
+            if fm.fileExists(atPath: organizationBackupURL.path),
+               let backupData = try? Data(contentsOf: organizationBackupURL),
+               let recovered = try? decoder.decode(OrganizationCatalog.self, from: backupData),
+               recovered.schemaVersion <= OrganizationCatalog.currentSchemaVersion {
+                let healed = OrganizationEngine.reconciled(recovered)
+                try? writeAtomic(backupData, to: url)
+                return OrganizationLoadResult(catalog: healed, status: .recoveredFromBackup)
+            }
             return OrganizationLoadResult(catalog: .empty, status: .clean)
         }
         do {
@@ -731,26 +743,45 @@ public actor DocumentRepository {
     public func recoverInterruptedWrites(now: Date = Date(), trashRetentionDays: Int = 30) throws -> RecoveryReport {
         var report = RecoveryReport()
 
-        // M8.1 P0.3: Reconcile any durable RestoreJournal BEFORE cleaning abandoned staging directories!
-        // If the app crashed after publishing documents but before merging folders/tags, complete the org merge now!
+        // M8.1 P0.3: Reconcile any durable write-ahead RestoreJournal BEFORE cleaning staging directories!
+        // Reconciles BOTH `committedSourceToDestMap` AND any `intendedSourceToDestMap` entries whose live directory
+        // already moved into `Documents/` before termination, and RETAINS staging if catalog persistence fails!
         if let stagedItems = try? fm.contentsOfDirectory(at: restoreStagingURL, includingPropertiesForKeys: nil) {
             for item in stagedItems {
                 let journalURL = item.appendingPathComponent("restore_journal.json")
-                if fm.fileExists(atPath: journalURL.path),
-                   let jData = try? Data(contentsOf: journalURL),
-                   let journal = try? decoder.decode(VaultRestoreJournal.self, from: jData),
-                   !journal.committedSourceToDestMap.isEmpty,
-                   journal.phase != .completed {
-                    let orgURL = item.appendingPathComponent("payload/organization.json")
-                    if let orgData = try? Data(contentsOf: orgURL),
-                       let backupOrg = try? decoder.decode(OrganizationCatalog.self, from: orgData) {
-                        let map = journal.committedSourceToDestMap
-                        _ = try? mutateOrganizationCatalog { live in
-                            _ = VaultBackupEngine.mergeOrganizationCatalog(
-                                backupOrg: OrganizationEngine.reconciled(backupOrg),
-                                sourceToDestDocMap: map,
-                                into: &live
-                            )
+                if fm.fileExists(atPath: journalURL.path) {
+                    guard let jData = try? Data(contentsOf: journalURL),
+                          let journal = try? decoder.decode(VaultRestoreJournal.self, from: jData) else {
+                        // Retain unreadable journal directory rather than destroying potentially recoverable metadata!
+                        continue
+                    }
+                    if journal.phase != .completed {
+                        var effectiveMap = journal.committedSourceToDestMap
+                        for (srcID, destID) in journal.intendedSourceToDestMap where effectiveMap[srcID] == nil {
+                            if documentDirectoryExists(id: destID) {
+                                effectiveMap[srcID] = destID
+                            }
+                        }
+                        if !effectiveMap.isEmpty {
+                            let orgURL = item.appendingPathComponent("payload/organization.json")
+                            guard let orgData = try? Data(contentsOf: orgURL),
+                                  let backupOrg = try? decoder.decode(OrganizationCatalog.self, from: orgData) else {
+                                // Retain staging when recovery payload cannot be loaded yet!
+                                continue
+                            }
+                            let finalMap = effectiveMap
+                            do {
+                                _ = try mutateOrganizationCatalog { live in
+                                    _ = VaultBackupEngine.mergeOrganizationCatalog(
+                                        backupOrg: OrganizationEngine.reconciled(backupOrg),
+                                        sourceToDestDocMap: finalMap,
+                                        into: &live
+                                    )
+                                }
+                            } catch {
+                                // Retain staging & journal on catalog write failure so next startup retries cleanly!
+                                continue
+                            }
                         }
                     }
                 }

@@ -1722,6 +1722,54 @@ final class PaperkeepCoreTests: XCTestCase {
         } catch {
             // Expected protective error!
         }
+
+        // 5. P0.3 (Round 11): Crash AFTER directory move BEFORE post-move journal update -> write-ahead `intendedSourceToDestMap` recovers!
+        let intentFolderID = UUID()
+        let intentDoc = try await phoneB.createDocument(title: "Published Just Before Crash")
+        let intentStaging = await phoneB.restoreStagingURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let intentPayload = intentStaging.appendingPathComponent("payload", isDirectory: true)
+        try FileManager.default.createDirectory(at: intentPayload, withIntermediateDirectories: true)
+        var intentOrg = OrganizationCatalog.empty
+        intentOrg.foldersByID[intentFolderID] = FolderRecord(id: intentFolderID, name: "Write-Ahead Folder")
+        intentOrg.documentFolderAssignments[intentDoc.id] = intentFolderID
+        try enc.encode(intentOrg).write(to: intentPayload.appendingPathComponent("organization.json"))
+        let writeAheadJournal = VaultRestoreJournal(
+            restoreID: UUID(),
+            backupID: UUID(),
+            startedAt: Date(),
+            phase: .publishingDocuments,
+            intendedSourceToDestMap: [intentDoc.id: intentDoc.id],
+            committedSourceToDestMap: [:] // Simulates crash BEFORE committed map updated!
+        )
+        try enc.encode(writeAheadJournal).write(to: intentStaging.appendingPathComponent("restore_journal.json"))
+
+        _ = try await phoneB.recoverInterruptedWrites()
+        let orgAfterIntent = await phoneB.loadOrganizationCatalog()
+        XCTAssertEqual(orgAfterIntent.foldersByID[intentFolderID]?.name, "Write-Ahead Folder")
+        XCTAssertEqual(orgAfterIntent.documentFolderAssignments[intentDoc.id], intentFolderID)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: intentStaging.path))
+
+        // 6. P0.3 (Round 11): Catalog persistence failure during recovery MUST RETAIN journal & staging for next retry!
+        let retryStaging = await phoneB.restoreStagingURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let retryPayload = retryStaging.appendingPathComponent("payload", isDirectory: true)
+        try FileManager.default.createDirectory(at: retryPayload, withIntermediateDirectories: true)
+        try enc.encode(intentOrg).write(to: retryPayload.appendingPathComponent("organization.json"))
+        try enc.encode(writeAheadJournal).write(to: retryStaging.appendingPathComponent("restore_journal.json"))
+        // Put future schema catalog in place so mutateOrganizationCatalog throws!
+        try enc.encode(OrganizationCatalog(schemaVersion: 99, revision: 1)).write(to: phoneB.organizationURL)
+        _ = try await phoneB.recoverInterruptedWrites()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: retryStaging.path), "P0.3: Failed catalog write MUST retain staging journal!")
+
+        // 7. P0.5 (Round 11): Missing primary organization.json with intact lastgood mirror auto-recovers!
+        let (phoneD, dirD) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: dirD) }
+        _ = try await phoneD.mutateOrganizationCatalog { cat in
+            _ = try OrganizationEngine.createFolder(name: "Mirror Survivor", in: &cat)
+        }
+        try FileManager.default.removeItem(at: phoneD.organizationURL)
+        let mirrorCheck = await phoneD.loadOrganizationCatalogWithStatus()
+        XCTAssertEqual(mirrorCheck.status, .recoveredFromBackup)
+        XCTAssertEqual(mirrorCheck.catalog.foldersByID.values.first?.name, "Mirror Survivor")
     }
 
     private func currentPhysicalFootprintMiB() -> Double {

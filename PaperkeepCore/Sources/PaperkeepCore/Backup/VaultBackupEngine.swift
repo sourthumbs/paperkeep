@@ -101,14 +101,46 @@ public enum RestoreJournalPhase: String, Codable, Sendable {
     case completed
 }
 
-/// Durable restore journal persisted inside `RestoreStaging/<restoreID>/restore_journal.json` (M8.1 P0.3).
-/// Allows startup recovery to complete an interrupted organization merge cleanly without losing folder/tag links!
+/// Durable write-ahead restore journal persisted inside `RestoreStaging/<restoreID>/restore_journal.json` (M8.1 P0.3).
+/// Records BOTH write-ahead intent (`intendedSourceToDestMap`) BEFORE publishing each document AND confirmed
+/// commits (`committedSourceToDestMap`), closing even the crash window between directory move and journal update!
 public struct VaultRestoreJournal: Codable, Sendable {
     public let restoreID: UUID
     public let backupID: UUID
     public let startedAt: Date
     public var phase: RestoreJournalPhase
+    public var intendedSourceToDestMap: [UUID: UUID]
     public var committedSourceToDestMap: [UUID: UUID]
+
+    public init(
+        restoreID: UUID,
+        backupID: UUID,
+        startedAt: Date,
+        phase: RestoreJournalPhase,
+        intendedSourceToDestMap: [UUID: UUID] = [:],
+        committedSourceToDestMap: [UUID: UUID] = [:]
+    ) {
+        self.restoreID = restoreID
+        self.backupID = backupID
+        self.startedAt = startedAt
+        self.phase = phase
+        self.intendedSourceToDestMap = intendedSourceToDestMap
+        self.committedSourceToDestMap = committedSourceToDestMap
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case restoreID, backupID, startedAt, phase, intendedSourceToDestMap, committedSourceToDestMap
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.restoreID = try c.decode(UUID.self, forKey: .restoreID)
+        self.backupID = try c.decode(UUID.self, forKey: .backupID)
+        self.startedAt = try c.decode(Date.self, forKey: .startedAt)
+        self.phase = try c.decode(RestoreJournalPhase.self, forKey: .phase)
+        self.intendedSourceToDestMap = try c.decodeIfPresent([UUID: UUID].self, forKey: .intendedSourceToDestMap) ?? [:]
+        self.committedSourceToDestMap = try c.decodeIfPresent([UUID: UUID].self, forKey: .committedSourceToDestMap) ?? [:]
+    }
 }
 
 /// Symmetric archive budget shared by BOTH backup writer and restore reader (M8.1 P0.6) so Paperkeep
@@ -631,6 +663,11 @@ public enum VaultBackupEngine {
                 }
                 let manifestBytes = try encoder.encode(doc)
                 try manifestBytes.write(to: prepDocDir.appendingPathComponent("manifest.json"), options: .atomic)
+
+                // M8.1 P0.3: Persist write-ahead intent BEFORE moving directory into `Documents/` so even a crash
+                // immediately after `moveItem` and before the post-move journal update recovers folder/tag links!
+                journal.intendedSourceToDestMap[item.sourceDocumentID] = destDocID
+                try writeJournal(journal, to: journalURL, encoder: encoder)
 
                 // Single exclusive atomic same-volume directory move into live `Documents/<destDocID>`!
                 try await repository.publishPreparedDocumentDirectory(from: prepDocDir, documentID: destDocID)
