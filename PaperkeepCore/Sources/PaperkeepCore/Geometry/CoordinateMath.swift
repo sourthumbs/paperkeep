@@ -221,6 +221,14 @@ public enum CoordinateMath {
 
         guard min(topLen, rightLen, botLen, leftLen) > 0.08 else { return nil }
 
+        // Reject extreme blank horizontal bands or hairline slivers while allowing tall receipts (e.g. 58x400mm = 0.145).
+        let physicalW = (topLen + botLen) * 0.5
+        let physicalH = max(1e-6, (leftLen + rightLen) * 0.5)
+        let physicalAspect = physicalW / physicalH
+        guard physicalAspect >= 0.14 && physicalAspect <= 2.85 else {
+            return nil
+        }
+
         let horizRatio = max(topLen, botLen) / min(topLen, botLen)
         let vertRatio = max(leftLen, rightLen) / min(leftLen, rightLen)
         guard horizRatio <= maxOppositeSideRatio, vertRatio <= maxOppositeSideRatio else {
@@ -293,5 +301,185 @@ public enum CoordinateMath {
             bottomRight: normPts[2],
             bottomLeft: normPts[3]
         ))
+    }
+
+    // MARK: - Interactive Signature Placement Geometry (Single Authoritative Coordinate Math)
+
+    /// Clamps a signature placement rectangle cleanly inside `[0, 1] × [0, 1]` so ink strokes NEVER extend
+    /// beyond the document edges, rejecting non-finite values safely.
+    public static func clampedSignatureRect(
+        _ rect: NormalizedRect,
+        minWidth: Double = 0.08,
+        minHeight: Double = 0.035
+    ) -> NormalizedRect {
+        let safeW = rect.width.isFinite ? rect.width : 0.36
+        let safeH = rect.height.isFinite ? rect.height : 0.12
+        let w = min(1.0, max(minWidth, safeW))
+        let h = min(1.0, max(minHeight, safeH))
+
+        let safeX = rect.x.isFinite ? rect.x : (0.5 - w * 0.5)
+        let safeY = rect.y.isFinite ? rect.y : (0.5 - h * 0.5)
+        let x = min(max(0.0, 1.0 - w), max(0.0, safeX))
+        let y = min(max(0.0, 1.0 - h), max(0.0, safeY))
+        return NormalizedRect(x: x, y: y, width: w, height: h)
+    }
+
+    /// Translates `startRect` by a SwiftUI top-left drag delta measured inside the EXACT aspect-fitted page frame `F`.
+    /// Always pass the placement captured at gesture start (NEVER accumulate repeated SwiftUI translations!).
+    public static func translatedSignatureRect(
+        from startRect: NormalizedRect,
+        deltaDisplay: CGSize,
+        pageFrame: CGRect
+    ) -> NormalizedRect {
+        guard pageFrame.width > 1.0, pageFrame.height > 1.0,
+              deltaDisplay.width.isFinite, deltaDisplay.height.isFinite else {
+            return clampedSignatureRect(startRect)
+        }
+        let dx = Double(deltaDisplay.width) / Double(pageFrame.width)
+        let dy = -Double(deltaDisplay.height) / Double(pageFrame.height)
+        return clampedSignatureRect(NormalizedRect(
+            x: startRect.x + dx,
+            y: startRect.y + dy,
+            width: startRect.width,
+            height: startRect.height
+        ))
+    }
+
+    /// Uniformly scales `startRect` preserving the signature's physical aspect ratio with ZERO distortion!
+    /// Clamps the uniform scale factor BEFORE computing final origin so width and height always stay proportional.
+    public static func scaledSignatureRect(
+        from startRect: NormalizedRect,
+        scaleFactor: Double,
+        anchorNormalized: NormalizedPoint? = nil,
+        minWidth: Double = 0.08,
+        minHeight: Double = 0.035
+    ) -> NormalizedRect {
+        let base = clampedSignatureRect(startRect, minWidth: minWidth, minHeight: minHeight)
+        guard scaleFactor.isFinite, scaleFactor > 0.01 else { return base }
+
+        let minUniformScale = max(minWidth / base.width, minHeight / base.height)
+        let maxUniformScale = min(1.0 / base.width, 1.0 / base.height)
+        let effectiveMax = max(minUniformScale, maxUniformScale)
+        let factor = min(effectiveMax, max(minUniformScale, scaleFactor))
+
+        let newW = base.width * factor
+        let newH = base.height * factor
+
+        let anchorX = (anchorNormalized?.x.isFinite == true)
+            ? min(1.0, max(0.0, anchorNormalized!.x))
+            : (base.x + base.width * 0.5)
+        let anchorY = (anchorNormalized?.y.isFinite == true)
+            ? min(1.0, max(0.0, anchorNormalized!.y))
+            : (base.y + base.height * 0.5)
+
+        // Preserve relative offset from anchor point
+        let relX = (anchorX - base.x) / base.width
+        let relY = (anchorY - base.y) / base.height
+        let newX = anchorX - relX * newW
+        let newY = anchorY - relY * newH
+
+        return clampedSignatureRect(
+            NormalizedRect(x: newX, y: newY, width: newW, height: newH),
+            minWidth: minWidth,
+            minHeight: minHeight
+        )
+    }
+
+    /// Accessible step-based nudge in Vision normalized coordinates (+dy moves UP on page, +dx moves RIGHT).
+    public static func nudgedSignatureRect(
+        from rect: NormalizedRect,
+        dx: Double,
+        dy: Double
+    ) -> NormalizedRect {
+        clampedSignatureRect(NormalizedRect(
+            x: rect.x + dx,
+            y: rect.y + dy,
+            width: rect.width,
+            height: rect.height
+        ))
+    }
+
+    /// Center signature cleanly on the page while preserving its size.
+    public static func centeredSignatureRect(sizeFrom rect: NormalizedRect) -> NormalizedRect {
+        let clamped = clampedSignatureRect(rect)
+        return clampedSignatureRect(NormalizedRect(
+            x: 0.5 - clamped.width * 0.5,
+            y: 0.5 - clamped.height * 0.5,
+            width: clamped.width,
+            height: clamped.height
+        ))
+    }
+
+    /// Composed simultaneous scale + translation from ONE gesture baseline so combined pinch + drag
+    /// NEVER double-applies transforms or snaps when one finger lifts!
+    public static func composedSignatureRect(
+        from baseRect: NormalizedRect,
+        scaleFactor: Double,
+        deltaDisplay: CGSize,
+        pageFrame: CGRect,
+        minWidth: Double = 0.08,
+        minHeight: Double = 0.035
+    ) -> NormalizedRect {
+        let scaled = scaledSignatureRect(
+            from: baseRect,
+            scaleFactor: scaleFactor,
+            minWidth: minWidth,
+            minHeight: minHeight
+        )
+        return translatedSignatureRect(
+            from: scaled,
+            deltaDisplay: deltaDisplay,
+            pageFrame: pageFrame
+        )
+    }
+
+    /// Re-normalizes drawn strokes tightly to their visible ink bounds (including stroke-cap radius padding
+    /// so isolated `i` dots, periods, and horizontal/vertical strokes are NEVER clipped or divided by zero!).
+    public static func tightlyNormalizedSignature(
+        strokes: [SignatureStroke],
+        canvasAspect: Double = 320.0 / 230.0
+    ) -> (strokes: [SignatureStroke], physicalAspect: Double) {
+        let validStrokes: [SignatureStroke] = strokes.compactMap { stroke in
+            let finitePts = stroke.points.filter { $0.x.isFinite && $0.y.isFinite }
+            guard !finitePts.isEmpty else { return nil }
+            if finitePts.count == 1, let p = finitePts.first {
+                // Preserve isolated dot (period / lowercase 'i' dot) as a tiny visible stroke!
+                let p2 = NormalizedPoint(x: min(1.0, p.x + 0.004), y: min(1.0, p.y + 0.004))
+                return SignatureStroke(points: [p, p2])
+            }
+            return SignatureStroke(points: finitePts)
+        }
+        let allPoints = validStrokes.flatMap(\.points)
+        guard !allPoints.isEmpty else { return ([], max(0.5, canvasAspect)) }
+
+        var minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0
+        for p in allPoints {
+            minX = min(minX, p.x)
+            maxX = max(maxX, p.x)
+            minY = min(minY, p.y)
+            maxY = max(maxY, p.y)
+        }
+        let rawSpanX = max(0.0, maxX - minX)
+        let rawSpanY = max(0.0, maxY - minY)
+        // Include stroke-radius breathing margin even for horizontal lines, vertical marks, or single dots
+        let padX = max(0.025, rawSpanX * 0.06)
+        let padY = max(0.030, rawSpanY * 0.06)
+        let loX = max(0.0, minX - padX)
+        let hiX = min(1.0, maxX + padX)
+        let loY = max(0.0, minY - padY)
+        let hiY = min(1.0, maxY + padY)
+        let boxW = max(0.04, hiX - loX)
+        let boxH = max(0.04, hiY - loY)
+
+        let tightened = validStrokes.map { stroke in
+            SignatureStroke(points: stroke.points.map { p in
+                NormalizedPoint(
+                    x: min(1.0, max(0.0, (p.x - loX) / boxW)),
+                    y: min(1.0, max(0.0, (p.y - loY) / boxH))
+                )
+            })
+        }
+        let aspect = (boxW * max(0.25, canvasAspect)) / boxH
+        return (tightened, min(5.5, max(0.65, aspect)))
     }
 }

@@ -57,9 +57,63 @@ public enum DocumentMutationEngine {
         return true
     }
 
-    public static func addSignature(in doc: inout ScanDocument, pageID: UUID, signature: SignaturePlacement, now: Date = Date()) -> Bool {
+    public static func addSignature(
+        in doc: inout ScanDocument,
+        pageID: UUID,
+        signature: SignaturePlacement,
+        expectedProcessingRevision: Int? = nil,
+        now: Date = Date()
+    ) -> Bool {
         guard let idx = doc.pages.firstIndex(where: { $0.id == pageID }) else { return false }
-        doc.pages[idx].edits.signatures.append(signature)
+        if let expectedProcessingRevision, doc.pages[idx].edits.processingRevision != expectedProcessingRevision {
+            return false
+        }
+        var clamped = signature
+        clamped.placementRect = CoordinateMath.clampedSignatureRect(signature.placementRect)
+        doc.pages[idx].edits.signatures.append(clamped)
+        doc.updatedAt = now
+        return true
+    }
+
+    public static func updateSignature(
+        in doc: inout ScanDocument,
+        pageID: UUID,
+        signatureID: UUID,
+        placementRect: NormalizedRect,
+        inkHex: String? = nil,
+        expectedProcessingRevision: Int? = nil,
+        now: Date = Date()
+    ) -> Bool {
+        guard let pageIdx = doc.pages.firstIndex(where: { $0.id == pageID }),
+              let sigIdx = doc.pages[pageIdx].edits.signatures.firstIndex(where: { $0.id == signatureID }) else {
+            return false
+        }
+        if let expectedProcessingRevision, doc.pages[pageIdx].edits.processingRevision != expectedProcessingRevision {
+            return false
+        }
+        doc.pages[pageIdx].edits.signatures[sigIdx].placementRect = CoordinateMath.clampedSignatureRect(placementRect)
+        if let inkHex {
+            doc.pages[pageIdx].edits.signatures[sigIdx].inkHex = inkHex
+        }
+        doc.updatedAt = now
+        return true
+    }
+
+    public static func removeSignature(
+        in doc: inout ScanDocument,
+        pageID: UUID,
+        signatureID: UUID,
+        expectedProcessingRevision: Int? = nil,
+        now: Date = Date()
+    ) -> Bool {
+        guard let pageIdx = doc.pages.firstIndex(where: { $0.id == pageID }),
+              let sigIdx = doc.pages[pageIdx].edits.signatures.firstIndex(where: { $0.id == signatureID }) else {
+            return false
+        }
+        if let expectedProcessingRevision, doc.pages[pageIdx].edits.processingRevision != expectedProcessingRevision {
+            return false
+        }
+        doc.pages[pageIdx].edits.signatures.remove(at: sigIdx)
         doc.updatedAt = now
         return true
     }

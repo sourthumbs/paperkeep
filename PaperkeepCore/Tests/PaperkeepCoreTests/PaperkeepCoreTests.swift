@@ -1038,6 +1038,282 @@ final class PaperkeepCoreTests: XCTestCase {
         XCTAssertFalse(privRaw.contains("5550099"), "CRITICAL M6 PRIVACY LEAK: cropped-out text leaked into .docx!")
     }
 
+    // MARK: - 13. M7 Red Team: Atomic Organization Catalog, Subtree Depth/Cycle Guards, Stable Tags & Signature Geometry
+
+    func testM7OrganizationCatalogHierarchyDepthSubtreeCyclesAtomicDeleteAndCorruptionRecovery() async throws {
+        let (repo, tmpDir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let doc1 = try await repo.createDocument(title: "Hospital Bill")
+        let doc2 = try await repo.createDocument(title: "Lab Results")
+
+        var catalog = OrganizationCatalog.empty
+        let medical = try OrganizationEngine.createFolder(name: "Medical", in: &catalog)
+        let visits = try OrganizationEngine.createFolder(name: "2027 Visits", parentID: medical.id, in: &catalog)
+        let labs = try OrganizationEngine.createFolder(name: "Bloodwork", parentID: visits.id, in: &catalog)
+        let taxes = try OrganizationEngine.createFolder(name: "Taxes", in: &catalog)
+        let taxes2027 = try OrganizationEngine.createFolder(name: "2027", parentID: taxes.id, in: &catalog)
+
+        XCTAssertEqual(OrganizationEngine.depth(of: medical.id, in: catalog), 1)
+        XCTAssertEqual(OrganizationEngine.depth(of: visits.id, in: catalog), 2)
+        XCTAssertEqual(OrganizationEngine.depth(of: labs.id, in: catalog), 3)
+        XCTAssertEqual(OrganizationEngine.subtreeHeight(of: medical.id, in: catalog), 3)
+        XCTAssertEqual(OrganizationEngine.subtreeHeight(of: visits.id, in: catalog), 2)
+
+        // Depth 4 creation MUST fail!
+        XCTAssertThrowsError(try OrganizationEngine.createFolder(name: "Too Deep", parentID: labs.id, in: &catalog)) { err in
+            XCTAssertEqual(err as? OrganizationError, .maxFolderDepthExceeded(maxDepth: 3))
+        }
+
+        // Astra P0 #6: Moving subtree of height 2 (`visits -> labs`) under depth-2 `taxes2027` would yield depth 4 -> MUST fail!
+        XCTAssertThrowsError(try OrganizationEngine.moveFolder(id: visits.id, toParentID: taxes2027.id, in: &catalog)) { err in
+            XCTAssertEqual(err as? OrganizationError, .maxFolderDepthExceeded(maxDepth: 3))
+        }
+        // Moving subtree of height 3 (`medical -> visits -> labs`) under depth-1 `taxes` would yield depth 4 -> MUST fail!
+        XCTAssertThrowsError(try OrganizationEngine.moveFolder(id: medical.id, toParentID: taxes.id, in: &catalog)) { err in
+            XCTAssertEqual(err as? OrganizationError, .maxFolderDepthExceeded(maxDepth: 3))
+        }
+        // Moving height-2 `visits` under depth-1 `taxes` yields depth 3 -> ALLOWED!
+        try OrganizationEngine.moveFolder(id: visits.id, toParentID: taxes.id, in: &catalog)
+        XCTAssertEqual(OrganizationEngine.depth(of: labs.id, in: catalog), 3)
+        // Move it back under `medical`
+        try OrganizationEngine.moveFolder(id: visits.id, toParentID: medical.id, in: &catalog)
+
+        // Self-parenting & descendant cycles MUST fail!
+        XCTAssertThrowsError(try OrganizationEngine.moveFolder(id: medical.id, toParentID: medical.id, in: &catalog)) { err in
+            XCTAssertEqual(err as? OrganizationError, .selfParentingNotAllowed)
+        }
+        XCTAssertThrowsError(try OrganizationEngine.moveFolder(id: medical.id, toParentID: labs.id, in: &catalog)) { err in
+            XCTAssertEqual(err as? OrganizationError, .descendantCycleNotAllowed)
+        }
+
+        // Assign documents & test atomic folder delete (NEVER deletes documents, reparents children + docs!)
+        try OrganizationEngine.assignDocument(doc1.id, toFolder: visits.id, in: &catalog)
+        try OrganizationEngine.assignDocument(doc2.id, toFolder: labs.id, in: &catalog)
+
+        try OrganizationEngine.deleteFolder(id: visits.id, in: &catalog)
+        XCTAssertNil(catalog.foldersByID[visits.id])
+        XCTAssertEqual(catalog.foldersByID[labs.id]?.parentID, medical.id, "Child folder must reparent to grandparent")
+        XCTAssertEqual(catalog.documentFolderAssignments[doc1.id], medical.id, "Docs in deleted folder must reparent to parent")
+        XCTAssertEqual(catalog.documentFolderAssignments[doc2.id], labs.id)
+
+        // Delete top-level `medical` -> doc1 becomes unfiled (nil), labs becomes top-level!
+        try OrganizationEngine.deleteFolder(id: medical.id, in: &catalog)
+        XCTAssertNil(catalog.foldersByID[labs.id]?.parentID)
+        XCTAssertNil(catalog.documentFolderAssignments[doc1.id])
+
+        // Stable tag identities + whitespace/case dedup + accented preservation + atomic merge on rename
+        let t1 = try OrganizationEngine.createOrFindTag(name: "Medical", in: &catalog)
+        let t2 = try OrganizationEngine.createOrFindTag(name: "  medical  ", in: &catalog)
+        XCTAssertEqual(t1.id, t2.id)
+        XCTAssertEqual(t1.displayName, "Medical")
+
+        let tCafe = try OrganizationEngine.createOrFindTag(name: "Café", in: &catalog)
+        let tPlain = try OrganizationEngine.createOrFindTag(name: "Cafe", in: &catalog)
+        XCTAssertNotEqual(tCafe.id, tPlain.id, "Distinct accented words must not silently collapse")
+
+        let tDoctor = try OrganizationEngine.createOrFindTag(name: "Doctor", in: &catalog)
+        try OrganizationEngine.toggleTag(t1.id, forDocument: doc1.id, in: &catalog)
+        try OrganizationEngine.toggleTag(tDoctor.id, forDocument: doc2.id, in: &catalog)
+        // Rename "Doctor" -> "medical" merges into t1 cleanly!
+        let merged = try OrganizationEngine.renameTag(id: tDoctor.id, newName: "medical", in: &catalog)
+        XCTAssertEqual(merged.id, t1.id)
+        XCTAssertNil(catalog.tagsByID[tDoctor.id])
+        XCTAssertEqual(OrganizationEngine.tags(forDocument: doc2.id, in: catalog).map(\.id), [t1.id])
+
+        // Atomic persistence + corrupted organization.json recovery NEVER hides documents!
+        try await repo.saveOrganizationCatalog(catalog)
+        let reloaded = await repo.loadOrganizationCatalog()
+        XCTAssertEqual(reloaded.foldersByID.count, catalog.foldersByID.count)
+        XCTAssertEqual(reloaded.tagsByID.count, catalog.tagsByID.count)
+
+        // Corrupt organization.json on disk -> auto-recovers from lastgood backup!
+        try Data("{not valid json!!!".utf8).write(to: repo.organizationURL)
+        let recoveredFromMirror = await repo.loadOrganizationCatalogWithStatus()
+        XCTAssertEqual(recoveredFromMirror.status, .recoveredFromBackup)
+        XCTAssertEqual(recoveredFromMirror.catalog.foldersByID.count, catalog.foldersByID.count)
+
+        // Corrupt BOTH primary and lastgood backup -> quarantines and keeps ALL scans discoverable!
+        try Data("{still broken!!!".utf8).write(to: repo.organizationURL)
+        try? FileManager.default.removeItem(at: repo.organizationBackupURL)
+        let quarantined = await repo.loadOrganizationCatalogWithStatus()
+        XCTAssertEqual(quarantined.status, .quarantinedCorrupt)
+        XCTAssertTrue(quarantined.catalog.foldersByID.isEmpty)
+        let allScans = try await repo.listDocuments(includeTrashed: false)
+        XCTAssertEqual(allScans.count, 2, "Damaged organization.json must NEVER hide active documents!")
+
+        // Cyclic imported graph reconciles safely without infinite loop
+        let fA = UUID(), fB = UUID()
+        var cyclic = OrganizationCatalog.empty
+        cyclic.foldersByID[fA] = FolderRecord(id: fA, name: "Cycle A", parentID: fB)
+        cyclic.foldersByID[fB] = FolderRecord(id: fB, name: "Cycle B", parentID: fA)
+        let healed = OrganizationEngine.reconciled(cyclic)
+        XCTAssertLessThanOrEqual(OrganizationEngine.depth(of: fA, in: healed), OrganizationCatalog.maxFolderDepth)
+        XCTAssertLessThanOrEqual(OrganizationEngine.depth(of: fB, in: healed), OrganizationCatalog.maxFolderDepth)
+    }
+
+    func testM7InteractiveSignaturePlacementGeometryClampingScalingAndPDFParity() async throws {
+        // 1. Exact drag translation inside a letterboxed aspect-fit page frame `F`
+        let container = CGRect(x: 0, y: 0, width: 400, height: 800)
+        let pageFrame = CoordinateMath.aspectFitRect(imageSize: CGSize(width: 850, height: 1100), in: container)
+        let start = NormalizedRect(x: 0.30, y: 0.20, width: 0.36, height: 0.12)
+
+        // Move right by 10% of pageFrame.width and UP by 10% of pageFrame.height (negative dy in SwiftUI top-left!)
+        let moved = CoordinateMath.translatedSignatureRect(
+            from: start,
+            deltaDisplay: CGSize(width: pageFrame.width * 0.10, height: -pageFrame.height * 0.10),
+            pageFrame: pageFrame
+        )
+        XCTAssertEqual(moved.x, 0.40, accuracy: 0.0005)
+        XCTAssertEqual(moved.y, 0.30, accuracy: 0.0005)
+        XCTAssertEqual(moved.width, start.width, accuracy: 0.0005)
+        XCTAssertEqual(moved.height, start.height, accuracy: 0.0005)
+
+        // Drag far past all 4 corners -> ALWAYS clamped completely inside [0, 1 - w] x [0, 1 - h]!
+        let topRightClamp = CoordinateMath.translatedSignatureRect(
+            from: start,
+            deltaDisplay: CGSize(width: 5000, height: -5000),
+            pageFrame: pageFrame
+        )
+        XCTAssertEqual(topRightClamp.x, 1.0 - start.width, accuracy: 0.0005)
+        XCTAssertEqual(topRightClamp.y, 1.0 - start.height, accuracy: 0.0005)
+
+        let bottomLeftClamp = CoordinateMath.translatedSignatureRect(
+            from: start,
+            deltaDisplay: CGSize(width: -5000, height: 5000),
+            pageFrame: pageFrame
+        )
+        XCTAssertEqual(bottomLeftClamp.x, 0.0, accuracy: 0.0005)
+        XCTAssertEqual(bottomLeftClamp.y, 0.0, accuracy: 0.0005)
+
+        // 2. Uniform pinch scaling preserves exact physical aspect ratio even when hitting page boundary!
+        let originalRatio = start.width / start.height
+        let hugeScaled = CoordinateMath.scaledSignatureRect(from: start, scaleFactor: 12.0)
+        XCTAssertLessThanOrEqual(hugeScaled.width, 1.0001)
+        XCTAssertLessThanOrEqual(hugeScaled.height, 1.0001)
+        XCTAssertEqual(hugeScaled.width / hugeScaled.height, originalRatio, accuracy: 0.001, "Scaling must NEVER distort handwriting aspect ratio!")
+
+        // Non-finite NaN / Infinity inputs are safely rejected
+        let nanScaled = CoordinateMath.scaledSignatureRect(from: start, scaleFactor: .nan)
+        XCTAssertEqual(nanScaled, start)
+        let zeroFrameDrag = CoordinateMath.translatedSignatureRect(from: start, deltaDisplay: CGSize(width: 100, height: 100), pageFrame: .zero)
+        XCTAssertEqual(zeroFrameDrag, start)
+
+        // 3. Tight stroke normalization eliminates wasted whitespace around drawn handwriting
+        let rawStrokes = [SignatureStroke(points: [
+            NormalizedPoint(x: 0.35, y: 0.45),
+            NormalizedPoint(x: 0.65, y: 0.55),
+        ])]
+        let tightened = CoordinateMath.tightlyNormalizedSignature(strokes: rawStrokes, canvasAspect: 320.0 / 230.0)
+        let xs = tightened.strokes.flatMap(\.points).map(\.x)
+        XCTAssertLessThan(xs.min() ?? 1.0, 0.12)
+        XCTAssertGreaterThan(xs.max() ?? 0.0, 0.88)
+
+        // 4. End-to-end mutation + PDF export parity check
+        let (repo, tmpDir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let jpeg = try renderSyntheticDocumentJPEG(labels: [("SIGN HERE", CGPoint(x: 0.1, y: 0.85), 40)])
+        var doc = try await repo.createDocument(title: "Moved Signature Contract")
+        let (d1, page) = try await repo.appendCapturedPage(to: doc.id, originalData: jpeg)
+        doc = d1
+        let sig = SignaturePlacement(strokes: tightened.strokes, placementRect: start, inkHex: "#1646A0")
+        XCTAssertTrue(DocumentMutationEngine.addSignature(in: &doc, pageID: page.id, signature: sig))
+        XCTAssertTrue(DocumentMutationEngine.updateSignature(in: &doc, pageID: page.id, signatureID: sig.id, placementRect: topRightClamp))
+        XCTAssertEqual(doc.pages[0].edits.signatures[0].placementRect, topRightClamp)
+        try await repo.saveManifest(doc)
+
+        let outPDF = tmpDir.appendingPathComponent("m7_moved_sig.pdf")
+        let res = try await SearchablePDFEngine.exportPDF(document: doc, repository: repo, destinationURL: outPDF)
+        XCTAssertEqual(res.pageCount, 1)
+
+        // Verify preview rect vs PDF rect geometric equivalence (same normalized proportions!)
+        let pdfImageRect = CGRect(x: 10, y: 10, width: 592, height: 772)
+        let pdfBox = CoordinateMath.visionToPDF(box: topRightClamp, imageRect: pdfImageRect)
+        let uiBox = CoordinateMath.visionToTopLeft(box: topRightClamp, containerRect: pageFrame)
+        XCTAssertEqual((pdfBox.minX - pdfImageRect.minX) / pdfImageRect.width, (uiBox.minX - pageFrame.minX) / pageFrame.width, accuracy: 0.0005)
+        XCTAssertEqual(pdfBox.width / pdfImageRect.width, uiBox.width / pageFrame.width, accuracy: 0.0005)
+        XCTAssertEqual(pdfBox.height / pdfImageRect.height, uiBox.height / pageFrame.height, accuracy: 0.0005)
+    }
+
+    func testM71RedTeamTallReceiptScopedFolderUndoStaleSignatureRevisionAndFutureSchema() async throws {
+        // 1. P0.1: Tall pharmacy receipt (80x300mm -> aspect 0.267) MUST survive quad regularization!
+        let tallReceiptQuad = NormalizedQuad(
+            topLeft: NormalizedPoint(x: 0.34, y: 0.96),
+            topRight: NormalizedPoint(x: 0.66, y: 0.96),
+            bottomRight: NormalizedPoint(x: 0.66, y: 0.04),
+            bottomLeft: NormalizedPoint(x: 0.34, y: 0.04)
+        )
+        let validatedReceipt = CoordinateMath.validateAndRegularizeQuad(tallReceiptQuad, imageAspect: 0.75)
+        XCTAssertNotNil(validatedReceipt, "P0.1: Legitimate tall pharmacy receipt must NOT be rejected!")
+
+        // Wide blank horizontal bottom strip (aspect > 2.85) MUST still be rejected!
+        let blankStrip = NormalizedQuad(
+            topLeft: NormalizedPoint(x: 0.01, y: 0.22),
+            topRight: NormalizedPoint(x: 0.99, y: 0.22),
+            bottomRight: NormalizedPoint(x: 0.99, y: 0.01),
+            bottomLeft: NormalizedPoint(x: 0.01, y: 0.01)
+        )
+        XCTAssertNil(CoordinateMath.validateAndRegularizeQuad(blankStrip, imageAspect: 0.75))
+
+        // 2. P1.3: Single-point dot signature stays visible & non-degenerate!
+        let singleDot = [SignatureStroke(points: [NormalizedPoint(x: 0.5, y: 0.5)])]
+        let normDot = CoordinateMath.tightlyNormalizedSignature(strokes: singleDot)
+        XCTAssertEqual(normDot.strokes.count, 1)
+        XCTAssertEqual(normDot.strokes[0].points.count, 2)
+
+        // 3. P0.2: Scoped Folder Undo MUST preserve newly created assignments, explicit moves, and Trash actions!
+        let docA = UUID(), docB = UUID(), docC = UUID()
+        var cat = OrganizationCatalog.empty
+        let medical = try OrganizationEngine.createFolder(name: "Medical", in: &cat)
+        let bills = try OrganizationEngine.createFolder(name: "Bills", in: &cat)
+        try OrganizationEngine.assignDocument(docA, toFolder: medical.id, in: &cat)
+        try OrganizationEngine.assignDocument(docB, toFolder: medical.id, in: &cat)
+
+        let undoRec = try OrganizationEngine.deleteFolderWithUndo(id: medical.id, in: &cat)
+        // Subsequent edits AFTER folder delete: create docC in Bills, trash docB (excluded from activeDocumentIDs!)
+        try OrganizationEngine.assignDocument(docC, toFolder: bills.id, in: &cat)
+        let activeAfterTrash: Set<UUID> = [docA, docC]
+        OrganizationEngine.undoFolderDeletion(undoRec, activeDocumentIDs: activeAfterTrash, in: &cat)
+
+        XCTAssertEqual(cat.documentFolderAssignments[docA], medical.id, "Active docA returns to restored Medical folder")
+        XCTAssertEqual(cat.documentFolderAssignments[docC], bills.id, "P0.2: Newer docC assignment in Bills MUST be preserved!")
+        XCTAssertNil(cat.documentFolderAssignments[docB], "P0.2: Trashed docB MUST NOT be re-assigned by folder Undo!")
+
+        // 4. P0.3: Stale processingRevision rejects signature commit cleanly!
+        var scanDoc = ScanDocument(title: "Contract", pages: [ScannedPage()])
+        let pageID = scanDoc.pages[0].id
+        let sig = SignaturePlacement(
+            strokes: normDot.strokes,
+            placementRect: NormalizedRect(x: 0.2, y: 0.2, width: 0.3, height: 0.1)
+        )
+        XCTAssertTrue(DocumentMutationEngine.addSignature(in: &scanDoc, pageID: pageID, signature: sig, expectedProcessingRevision: 1))
+        XCTAssertTrue(DocumentMutationEngine.rotatePageClockwise(in: &scanDoc, pageID: pageID)) // bumps rev -> 2!
+        XCTAssertFalse(
+            DocumentMutationEngine.updateSignature(
+                in: &scanDoc, pageID: pageID, signatureID: sig.id,
+                placementRect: NormalizedRect(x: 0.5, y: 0.5, width: 0.3, height: 0.1),
+                expectedProcessingRevision: 1
+            ),
+            "P0.3: Stale processingRevision must reject signature mutation!"
+        )
+
+        // 5. P0.5: Unsupported future schemaVersion on disk MUST NOT be overwritten!
+        let (repo, tmpDir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let futureCat = OrganizationCatalog(schemaVersion: 99, revision: 5)
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        try enc.encode(futureCat).write(to: repo.organizationURL)
+        let loaded = await repo.loadOrganizationCatalogWithStatus()
+        XCTAssertEqual(loaded.status, .unsupportedFutureSchema(99))
+        do {
+            try await repo.saveOrganizationCatalog(OrganizationCatalog.empty)
+            XCTFail("P0.5: Must refuse to overwrite future schemaVersion catalog!")
+        } catch {
+            // Expected protective error!
+        }
+    }
+
     private func currentPhysicalFootprintMiB() -> Double {
         Self.samplePhysicalFootprintMiB()
     }

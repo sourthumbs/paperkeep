@@ -5,7 +5,7 @@ import UIKit
 /// Smooth handwritten signature canvas (finger or Apple Pencil) with full multi-color sRGB vector inks,
 /// Stroke Undo, Clear, and contrast check on white paper even in Dark Mode.
 public struct SignaturePadSheet: View {
-    public var onPlaceSignature: ([SignatureStroke], String) -> Void
+    public var onPlaceSignature: ([SignatureStroke], String, Double) -> Void
     public var onCancel: () -> Void
 
     @State private var strokes: [[CGPoint]] = []
@@ -15,7 +15,7 @@ public struct SignaturePadSheet: View {
     @State private var canvasSize: CGSize = CGSize(width: 320, height: 220)
 
     public init(
-        onPlaceSignature: @escaping ([SignatureStroke], String) -> Void,
+        onPlaceSignature: @escaping ([SignatureStroke], String, Double) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.onPlaceSignature = onPlaceSignature
@@ -74,6 +74,9 @@ public struct SignaturePadSheet: View {
                             .onEnded { _ in
                                 if activeStroke.count >= 2 {
                                     strokes.append(activeStroke)
+                                } else if let dot = activeStroke.first {
+                                    // Preserve isolated dots (periods, lowercase 'i' dots) cleanly!
+                                    strokes.append([dot, CGPoint(x: dot.x + 0.8, y: dot.y + 0.8)])
                                 }
                                 activeStroke = []
                             }
@@ -162,9 +165,11 @@ public struct SignaturePadSheet: View {
                     .disabled(strokes.isEmpty)
 
                     Button {
-                        let normalized = normalizedStrokes()
-                        guard !normalized.isEmpty else { return }
-                        onPlaceSignature(normalized, inkHex)
+                        let raw = normalizedStrokes()
+                        guard !raw.isEmpty else { return }
+                        let aspect = Double(max(1, canvasSize.width) / max(1, canvasSize.height))
+                        let tightened = CoordinateMath.tightlyNormalizedSignature(strokes: raw, canvasAspect: aspect)
+                        onPlaceSignature(tightened.strokes, inkHex, tightened.physicalAspect)
                     } label: {
                         Text("Place")
                             .font(.headline.weight(.bold))

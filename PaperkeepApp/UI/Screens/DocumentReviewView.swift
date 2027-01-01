@@ -15,7 +15,10 @@ public struct DocumentReviewView: View {
     @State private var showingAdjustmentsSheet = false
     @State private var showingCropSheet = false
     @State private var showingSignatureSheet = false
+    @State private var signatureSession: SignatureEditingSession?
     @State private var showingOrganizerSheet = false
+    @State private var showingFolderPicker = false
+    @State private var showingTagsSheet = false
     @State private var showingWordExportSheet = false
     @State private var showingAddPageCamera = false
     @State private var retakeTargetPageID: UUID?
@@ -52,12 +55,31 @@ public struct DocumentReviewView: View {
 
             if let doc = document, !doc.pages.isEmpty {
                 VStack(spacing: 0) {
-                    smartMetadataStrip(for: doc)
-                    pageStage(for: doc)
-                    if doc.pages.count > 1 {
-                        pageNavigatorBar(count: doc.pages.count)
+                    if signatureSession == nil {
+                        smartMetadataStrip(for: doc)
                     }
-                    bottomActionDock(for: doc)
+
+                    if let activeSession = signatureSession,
+                       let editingPage = doc.pages.first(where: { $0.id == activeSession.pageID }) {
+                        // Dedicated non-paging surface during Signature Editing Mode:
+                        // guarantees TabView NEVER steals 1-finger drag or 2-finger pinch!
+                        dedicatedSignatureEditingStage(doc: doc, page: editingPage)
+                        SignatureEditingControlBar(
+                            session: Binding(
+                                get: { signatureSession ?? activeSession },
+                                set: { signatureSession = $0 }
+                            ),
+                            onDelete: { handleDeleteEditingSignature() },
+                            onCancel: { signatureSession = nil },
+                            onCommit: { Task { await commitEditingSignature() } }
+                        )
+                    } else {
+                        pageStage(for: doc)
+                        if doc.pages.count > 1 {
+                            pageNavigatorBar(count: doc.pages.count)
+                        }
+                        bottomActionDock(for: doc)
+                    }
                 }
             } else {
                 emptyDocumentRecoveryView
@@ -70,71 +92,93 @@ public struct DocumentReviewView: View {
             }
         }
         .animation(PaperkeepTheme.sheetCalmAnimation(reduceMotion: reduceMotion), value: store.bannerMessage)
-        .navigationTitle(document?.title ?? "Scan")
+        .onChange(of: currentPage?.edits.processingRevision) { _, newRev in
+            if let session = signatureSession, let newRev, session.processingRevision != newRev {
+                signatureSession = nil
+            }
+        }
+        .navigationTitle(signatureSession != nil ? "Place Signature" : (document?.title ?? "Scan"))
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(signatureSession != nil)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if store.canUndo(docID: documentID) {
-                    Button {
-                        Task { await store.undo(docID: documentID) }
-                    } label: {
-                        Label("Undo", systemImage: "arrow.uturn.backward")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .accessibilityLabel("Undo \(store.lastUndoLabel(docID: documentID) ?? "last change")")
-                }
-
-                Menu {
-                    Button {
-                        showingWordExportSheet = true
-                    } label: {
-                        Label("Export to Word / Pages (.docx)", systemImage: "doc.richtext")
-                    }
-
-                    Button {
-                        Task { await openExtractedText() }
-                    } label: {
-                        Label("Copy Words from Scan", systemImage: "doc.on.doc")
-                    }
-
-                    Button {
-                        renameDraft = document?.title ?? ""
-                        showingRenameAlert = true
-                    } label: {
-                        Label("Rename Scan", systemImage: "pencil")
-                    }
-
-                    if let page = currentPage, page.sourceKind != .pdfImport {
+                if signatureSession == nil {
+                    if store.canUndo(docID: documentID) {
                         Button {
-                            Task { await store.splitBookSpread(docID: documentID, pageID: page.id) }
+                            Task { await store.undo(docID: documentID) }
                         } label: {
-                            Label("Split 2 Book Pages", systemImage: "book.pages")
+                            Label("Undo", systemImage: "arrow.uturn.backward")
+                                .font(.subheadline.weight(.semibold))
                         }
+                        .accessibilityLabel("Undo \(store.lastUndoLabel(docID: documentID) ?? "last change")")
                     }
 
-                    if let page = currentPage, !page.edits.signatures.isEmpty {
+                    Menu {
+                        Button {
+                            showingFolderPicker = true
+                        } label: {
+                            Label("Move to Folder", systemImage: "folder")
+                        }
+
+                        Button {
+                            showingTagsSheet = true
+                        } label: {
+                            Label("Tags", systemImage: "tag")
+                        }
+
+                        Divider()
+
+                        Button {
+                            showingWordExportSheet = true
+                        } label: {
+                            Label("Export to Word / Pages (.docx)", systemImage: "doc.richtext")
+                        }
+
+                        Button {
+                            Task { await openExtractedText() }
+                        } label: {
+                            Label("Copy Words from Scan", systemImage: "doc.on.doc")
+                        }
+
+                        Button {
+                            renameDraft = document?.title ?? ""
+                            showingRenameAlert = true
+                        } label: {
+                            Label("Rename Scan", systemImage: "pencil")
+                        }
+
+                        if let page = currentPage, page.sourceKind != .pdfImport {
+                            Button {
+                                Task { await store.splitBookSpread(docID: documentID, pageID: page.id) }
+                            } label: {
+                                Label("Split 2 Book Pages", systemImage: "book.pages")
+                            }
+                        }
+
+                        if let page = currentPage, !page.edits.signatures.isEmpty {
+                            Button(role: .destructive) {
+                                Task { await store.clearSignatures(docID: documentID, pageID: page.id) }
+                            } label: {
+                                Label("Remove All Signatures", systemImage: "xmark.circle")
+                            }
+                        }
+
+                        Divider()
+
                         Button(role: .destructive) {
-                            Task { await store.clearSignatures(docID: documentID, pageID: page.id) }
+                            Task {
+                                await store.moveToTrash(docID: documentID)
+                                dismiss()
+                            }
                         } label: {
-                            Label("Remove Signature", systemImage: "xmark.circle")
-                        }
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        Task {
-                            await store.moveToTrash(docID: documentID)
-                            dismiss()
+                            Label("Move Scan to Trash", systemImage: "trash")
                         }
                     } label: {
-                        Label("Move Scan to Trash", systemImage: "trash")
+                        Image(systemName: "ellipsis.circle")
+                            .font(.title3)
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.title3)
+                    .accessibilityLabel("More document options")
                 }
-                .accessibilityLabel("More document options")
             }
         }
         .sheet(isPresented: $showingSendOptions) {
@@ -178,17 +222,43 @@ public struct DocumentReviewView: View {
         .sheet(isPresented: $showingSignatureSheet) {
             if let page = currentPage {
                 SignaturePadSheet(
-                    onPlaceSignature: { strokes, inkHex in
+                    onPlaceSignature: { strokes, inkHex, physicalAspect in
                         showingSignatureSheet = false
+                        // Compute aspect-preserving initial box in normalized page space
+                        let pageAspect: Double = (page.pixelWidth > 0 && page.pixelHeight > 0)
+                            ? (Double(page.pixelWidth) / Double(page.pixelHeight))
+                            : (8.5 / 11.0)
+                        let initialW = 0.40
+                        let rawH = (initialW * pageAspect) / max(0.65, physicalAspect)
+                        let initialH = min(0.28, max(0.06, rawH))
                         let placement = SignaturePlacement(
                             strokes: strokes,
-                            placementRect: NormalizedRect(x: 0.48, y: 0.08, width: 0.42, height: 0.14),
+                            placementRect: CoordinateMath.clampedSignatureRect(
+                                NormalizedRect(x: 0.5 - initialW * 0.5, y: 0.12, width: initialW, height: initialH)
+                            ),
                             inkHex: inkHex
                         )
-                        Task { await store.addSignature(docID: documentID, pageID: page.id, signature: placement) }
+                        // Enter interactive drag + pinch editing mode immediately!
+                        signatureSession = SignatureEditingSession(
+                            documentID: documentID,
+                            pageID: page.id,
+                            signature: placement,
+                            processingRevision: page.edits.processingRevision,
+                            isNewSignature: true
+                        )
                     },
                     onCancel: { showingSignatureSheet = false }
                 )
+            }
+        }
+        .sheet(isPresented: $showingFolderPicker) {
+            DocumentFolderPickerSheet(store: store, documentID: documentID) {
+                showingFolderPicker = false
+            }
+        }
+        .sheet(isPresented: $showingTagsSheet) {
+            DocumentTagsSheet(store: store, documentID: documentID) {
+                showingTagsSheet = false
             }
         }
         .sheet(isPresented: $showingOrganizerSheet) {
@@ -256,10 +326,39 @@ public struct DocumentReviewView: View {
         let hasReceipt = doc.receiptInfo != nil
         let hasContact = doc.contactInfo?.hasActionableField == true
         let isCard = doc.kind == .cardDualSided
+        let assignedFolder = store.folder(for: doc.id)
+        let assignedTags = store.tags(for: doc.id)
 
-        if hasReceipt || hasContact || isCard {
+        if hasReceipt || hasContact || isCard || assignedFolder != nil || !assignedTags.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
+                    if let folder = assignedFolder {
+                        Button {
+                            showingFolderPicker = true
+                        } label: {
+                            Label(folder.name, systemImage: folder.iconName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.fromSRGBHex(folder.colorHex))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Capsule().fill(PaperkeepTheme.surface))
+                                .overlay(Capsule().strokeBorder(Color.fromSRGBHex(folder.colorHex).opacity(0.45), lineWidth: 1))
+                        }
+                    }
+
+                    ForEach(assignedTags) { tag in
+                        Button {
+                            showingTagsSheet = true
+                        } label: {
+                            Label(tag.displayName, systemImage: "tag.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PaperkeepTheme.inkPrimary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .background(Capsule().fill(PaperkeepTheme.surfaceSubtle))
+                        }
+                    }
+
                     if let receipt = doc.receiptInfo {
                         let summary = [receipt.merchant, receipt.totalAmount, receipt.dateText]
                             .compactMap { $0 }
@@ -302,54 +401,82 @@ public struct DocumentReviewView: View {
         }
     }
 
-    // MARK: - Instant Page Preview Canvas
+    // MARK: - Instant Page Preview Canvas & Dedicated Signature Editing Surface
+
+    private func dedicatedSignatureEditingStage(doc: ScanDocument, page: ScannedPage) -> some View {
+        PageSignatureCanvasView(
+            imageURL: page.sourceKind == .pdfImport
+                ? store.thumbnailURL(docID: doc.id, page: page)
+                : store.displayImageURL(docID: doc.id, page: page),
+            fallbackPixelSize: CGSize(width: CGFloat(page.pixelWidth), height: CGFloat(page.pixelHeight)),
+            signatures: page.edits.signatures,
+            editingSession: $signatureSession,
+            isEditingMode: true,
+            onSelectSignature: { _ in },
+            onDeleteEditingSignature: { handleDeleteEditingSignature() }
+        )
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 
     @ViewBuilder
     private func pageStage(for doc: ScanDocument) -> some View {
         TabView(selection: $currentPageIndex) {
             ForEach(Array(doc.pages.enumerated()), id: \.element.id) { idx, page in
-                GeometryReader { geo in
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(PaperkeepTheme.surface)
-                            .shadow(color: .black.opacity(0.10), radius: 14, y: 6)
+                ZStack {
+                    PageSignatureCanvasView(
+                        imageURL: page.sourceKind == .pdfImport
+                            ? store.thumbnailURL(docID: doc.id, page: page)
+                            : store.displayImageURL(docID: doc.id, page: page),
+                        fallbackPixelSize: CGSize(width: CGFloat(page.pixelWidth), height: CGFloat(page.pixelHeight)),
+                        signatures: page.edits.signatures,
+                        editingSession: $signatureSession,
+                        isEditingMode: false,
+                        onSelectSignature: { tappedSig in
+                            signatureSession = SignatureEditingSession(
+                                documentID: doc.id,
+                                pageID: page.id,
+                                signature: tappedSig,
+                                processingRevision: page.edits.processingRevision,
+                                isNewSignature: false
+                            )
+                        },
+                        onDeleteEditingSignature: {}
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
 
-                        BoundedDiskImageView(
-                            url: page.sourceKind == .pdfImport
-                                ? store.thumbnailURL(docID: doc.id, page: page)
-                                : store.displayImageURL(docID: doc.id, page: page),
-                            maxPixelSize: 1600,
-                            contentMode: .fit
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay {
-                            // Live signature preview overlay on page
-                            if !page.edits.signatures.isEmpty {
-                                SignatureOverlayPreview(signatures: page.edits.signatures)
+                    if store.processingPageIDs.contains(page.id) {
+                        VStack {
+                            Spacer()
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .scaleEffect(0.85)
+                                Text("Making text searchable…")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(PaperkeepTheme.inkPrimary)
                             }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(PaperkeepTheme.surface.opacity(0.95)))
+                            .overlay(Capsule().strokeBorder(PaperkeepTheme.hairline, lineWidth: 1))
+                            .padding(.bottom, 16)
                         }
-                        .padding(4)
-
-                        if store.processingPageIDs.contains(page.id) {
-                            VStack {
-                                Spacer()
-                                HStack(spacing: 8) {
-                                    ProgressView()
-                                        .scaleEffect(0.85)
-                                    Text("Making text searchable…")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(PaperkeepTheme.inkPrimary)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Capsule().fill(PaperkeepTheme.surface.opacity(0.95)))
+                    } else if !page.edits.signatures.isEmpty {
+                        VStack {
+                            Spacer()
+                            Text("Tap signature to move or resize")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PaperkeepTheme.inkSecondary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(PaperkeepTheme.surface.opacity(0.92)))
                                 .overlay(Capsule().strokeBorder(PaperkeepTheme.hairline, lineWidth: 1))
-                                .padding(.bottom, 16)
-                            }
+                                .padding(.bottom, 12)
                         }
+                        .allowsHitTesting(false)
                     }
-                    .frame(maxWidth: geo.size.width - 32, maxHeight: geo.size.height - 20)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .tag(idx)
             }
@@ -862,42 +989,47 @@ public struct DocumentReviewView: View {
         copiedTextContent = await store.fullRecognizedText(for: documentID)
         showingCopiedTextSheet = true
     }
-}
 
-// MARK: - Signature Vector Preview Overlay
+    private func commitEditingSignature() async {
+        guard let session = signatureSession else { return }
+        signatureSession = nil
+        if session.isNewSignature {
+            let sig = SignaturePlacement(
+                id: session.signatureID,
+                strokes: session.strokes,
+                placementRect: session.draftPlacement,
+                inkHex: session.draftInk
+            )
+            await store.addSignature(
+                docID: session.documentID,
+                pageID: session.pageID,
+                signature: sig,
+                expectedProcessingRevision: session.processingRevision
+            )
+        } else if session.draftPlacement != session.originalPlacement || session.draftInk != session.originalInk {
+            await store.updateSignature(
+                docID: session.documentID,
+                pageID: session.pageID,
+                signatureID: session.signatureID,
+                placementRect: session.draftPlacement,
+                inkHex: session.draftInk,
+                expectedProcessingRevision: session.processingRevision
+            )
+        }
+    }
 
-private struct SignatureOverlayPreview: View {
-    let signatures: [SignaturePlacement]
-
-    var body: some View {
-        GeometryReader { geo in
-            ForEach(signatures) { sig in
-                let rect = CoordinateMath.visionToTopLeft(
-                    box: sig.placementRect,
-                    containerRect: CGRect(origin: .zero, size: geo.size)
-                )
-                let rgb = SignatureInkSwatch.parseSRGBHex(sig.inkHex)
-                Path { path in
-                    for stroke in sig.strokes where stroke.points.count >= 2 {
-                        let first = stroke.points[0]
-                        path.move(to: CGPoint(
-                            x: rect.minX + first.x * rect.width,
-                            y: rect.minY + (1.0 - first.y) * rect.height
-                        ))
-                        for pt in stroke.points.dropFirst() {
-                            path.addLine(to: CGPoint(
-                                x: rect.minX + pt.x * rect.width,
-                                y: rect.minY + (1.0 - pt.y) * rect.height
-                            ))
-                        }
-                    }
-                }
-                .stroke(
-                    Color(.sRGB, red: rgb.r, green: rgb.g, blue: rgb.b, opacity: 1.0),
-                    style: StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round)
+    private func handleDeleteEditingSignature() {
+        guard let session = signatureSession else { return }
+        signatureSession = nil
+        if !session.isNewSignature {
+            Task {
+                await store.removeSignature(
+                    docID: session.documentID,
+                    pageID: session.pageID,
+                    signatureID: session.signatureID,
+                    expectedProcessingRevision: session.processingRevision
                 )
             }
         }
-        .allowsHitTesting(false)
     }
 }

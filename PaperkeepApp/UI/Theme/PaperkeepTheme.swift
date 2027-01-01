@@ -180,9 +180,13 @@ public struct BoundedDiskImageView: View {
 /// Calm floating feedback toast anchored cleanly without blocking buttons.
 public struct CalmToastBanner: View {
     public let message: String
+    public var actionTitle: String?
+    public var onAction: (() -> Void)?
 
-    public init(message: String) {
+    public init(message: String, actionTitle: String? = nil, onAction: (() -> Void)? = nil) {
         self.message = message
+        self.actionTitle = actionTitle
+        self.onAction = onAction
     }
 
     public var body: some View {
@@ -194,6 +198,16 @@ public struct CalmToastBanner: View {
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(PaperkeepTheme.inkPrimary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let actionTitle, let onAction {
+                Button(action: onAction) {
+                    Text(actionTitle)
+                        .font(.callout.weight(.bold))
+                        .foregroundStyle(PaperkeepTheme.forestPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(PaperkeepTheme.surfaceSubtle))
+                }
+            }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
@@ -207,7 +221,6 @@ public struct CalmToastBanner: View {
                 .strokeBorder(PaperkeepTheme.hairline, lineWidth: 1)
         )
         .padding(.horizontal, 20)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isStaticText)
+        .accessibilityElement(children: .contain)
     }
 }

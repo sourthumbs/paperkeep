@@ -9,6 +9,16 @@ public struct DocumentUndoEntry: Sendable {
     public let snapshot: ScanDocument
 }
 
+public enum OrganizationUndoAction: Sendable {
+    case folderDeletion(FolderDeletionUndoRecord)
+    case tagDeletion(tag: TagRecord, documentIDs: [UUID])
+}
+
+public struct OrganizationUndoEntry: Sendable {
+    public let label: String
+    public let action: OrganizationUndoAction
+}
+
 /// Central `@MainActor` store coordinating Paperkeep's disk-backed vault,
 /// bounded background image-processing + Vision OCR queue, Undo safety, and 30-day Trash Archive.
 @MainActor
@@ -16,11 +26,13 @@ public struct DocumentUndoEntry: Sendable {
 public final class PaperkeepStore {
     public private(set) var documents: [ScanDocument] = []
     public private(set) var trashedDocuments: [ScanDocument] = []
+    public private(set) var organization: OrganizationCatalog = .empty
     public private(set) var isLoaded: Bool = false
     public private(set) var processingPageIDs: Set<UUID> = []
     public private(set) var isExporting: Bool = false
     public private(set) var exportProgress: Double = 0
     public private(set) var bannerMessage: String?
+    public private(set) var bannerUndoOrganizationAction: Bool = false
     public private(set) var errorMessage: String?
 
     // Elderly-safe user preferences (swipe-to-delete STRICTLY OFF by default!)
@@ -36,6 +48,7 @@ public final class PaperkeepStore {
 
     public let repository: DocumentRepository
     private var undoStacks: [UUID: [DocumentUndoEntry]] = [:]
+    private var organizationUndoStack: [OrganizationUndoEntry] = []
     private var processingQueue: [(docID: UUID, pageID: UUID, autoDetectQuad: Bool)] = []
     private var isProcessingLoopActive = false
 
@@ -106,6 +119,18 @@ public final class PaperkeepStore {
     public func reloadLists() async throws {
         self.documents = try await repository.listDocuments(includeTrashed: false)
         self.trashedDocuments = try await repository.listDocuments(onlyTrashed: true)
+        let orgResult = await repository.loadOrganizationCatalogWithStatus()
+        self.organization = orgResult.catalog
+        switch orgResult.status {
+        case .clean:
+            break
+        case .recoveredFromBackup:
+            showBanner("Recovered your folders safely from backup.")
+        case .quarantinedCorrupt:
+            showBanner("Folder list needed repair. All your scans are safe in All Scans.")
+        case .unsupportedFutureSchema:
+            showBanner("Folders were created by a newer Paperkeep version. All scans are safe in All Scans.")
+        }
     }
 
     public func document(id: UUID) -> ScanDocument? {
@@ -116,10 +141,16 @@ public final class PaperkeepStore {
 
     public func createDocument(
         title: String? = nil,
-        kind: DocumentKind = .document
+        kind: DocumentKind = .document,
+        folderID: UUID? = nil
     ) async throws -> ScanDocument {
         let finalTitle = title ?? Self.defaultTitle(for: kind)
         let doc = try await repository.createDocument(title: finalTitle, kind: kind)
+        if let folderID, organization.foldersByID[folderID] != nil {
+            _ = try? await repository.mutateOrganizationCatalog { catalog in
+                try OrganizationEngine.assignDocument(doc.id, toFolder: folderID, in: &catalog)
+            }
+        }
         try await reloadLists()
         return doc
     }
@@ -155,13 +186,14 @@ public final class PaperkeepStore {
     public func appendImportedPayloads(
         to existingDocID: UUID? = nil,
         suggestedTitle: String,
-        payloads: [ImportedPagePayload]
+        payloads: [ImportedPagePayload],
+        folderID: UUID? = nil
     ) async throws -> ScanDocument {
         var doc: ScanDocument
         if let existingDocID, let found = document(id: existingDocID) {
             doc = found
         } else {
-            doc = try await createDocument(title: suggestedTitle, kind: .document)
+            doc = try await createDocument(title: suggestedTitle, kind: .document, folderID: folderID)
         }
 
         for payload in payloads {
@@ -417,16 +449,96 @@ public final class PaperkeepStore {
         }
     }
 
-    public func addSignature(docID: UUID, pageID: UUID, signature: SignaturePlacement) async {
-        guard var doc = document(id: docID) else { return }
-        pushUndo(doc: doc, label: "Add Signature")
-        guard DocumentMutationEngine.addSignature(in: &doc, pageID: pageID, signature: signature) else { return }
+    @discardableResult
+    public func addSignature(
+        docID: UUID,
+        pageID: UUID,
+        signature: SignaturePlacement,
+        expectedProcessingRevision: Int? = nil
+    ) async -> Bool {
+        guard var doc = document(id: docID) else { return false }
+        let before = doc
+        guard DocumentMutationEngine.addSignature(
+            in: &doc,
+            pageID: pageID,
+            signature: signature,
+            expectedProcessingRevision: expectedProcessingRevision
+        ) else {
+            showBanner("Page changed before signature was saved. Please place it again.")
+            return false
+        }
+        pushUndo(doc: before, label: "Add Signature")
         do {
             try await repository.saveManifest(doc)
             try await reloadLists()
             showBanner("Signature placed.")
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func updateSignature(
+        docID: UUID,
+        pageID: UUID,
+        signatureID: UUID,
+        placementRect: NormalizedRect,
+        inkHex: String? = nil,
+        expectedProcessingRevision: Int? = nil
+    ) async -> Bool {
+        guard var doc = document(id: docID) else { return false }
+        let before = doc
+        guard DocumentMutationEngine.updateSignature(
+            in: &doc,
+            pageID: pageID,
+            signatureID: signatureID,
+            placementRect: placementRect,
+            inkHex: inkHex,
+            expectedProcessingRevision: expectedProcessingRevision
+        ) else {
+            showBanner("Page changed before signature was saved. Please place it again.")
+            return false
+        }
+        pushUndo(doc: before, label: "Move Signature")
+        do {
+            try await repository.saveManifest(doc)
+            try await reloadLists()
+            showBanner("Signature saved.")
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func removeSignature(
+        docID: UUID,
+        pageID: UUID,
+        signatureID: UUID,
+        expectedProcessingRevision: Int? = nil
+    ) async -> Bool {
+        guard var doc = document(id: docID) else { return false }
+        let before = doc
+        guard DocumentMutationEngine.removeSignature(
+            in: &doc,
+            pageID: pageID,
+            signatureID: signatureID,
+            expectedProcessingRevision: expectedProcessingRevision
+        ) else {
+            return false
+        }
+        pushUndo(doc: before, label: "Remove Signature")
+        do {
+            try await repository.saveManifest(doc)
+            try await reloadLists()
+            showBanner("Signature removed. Tap Undo to bring it back.")
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -439,6 +551,250 @@ public final class PaperkeepStore {
         do {
             try await repository.saveManifest(doc)
             try await reloadLists()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Folders & Tags (Single Authoritative Atomic OrganizationCatalog)
+
+    public var canUndoOrganization: Bool {
+        !organizationUndoStack.isEmpty
+    }
+
+    public var lastOrganizationUndoLabel: String? {
+        organizationUndoStack.last?.label
+    }
+
+    private func pushOrganizationUndo(label: String, action: OrganizationUndoAction) {
+        organizationUndoStack.append(OrganizationUndoEntry(label: label, action: action))
+        if organizationUndoStack.count > 15 {
+            organizationUndoStack.removeFirst()
+        }
+    }
+
+    /// Scoped Undo for organization deletions (M7.1 P0.2): NEVER overwrites unrelated newer folders,
+    /// newer document assignments, tag edits, or Trash actions!
+    public func undoOrganization() async {
+        guard let entry = organizationUndoStack.popLast() else { return }
+        let activeDocIDs = Set(documents.map(\.id))
+        do {
+            let updated: OrganizationCatalog
+            switch entry.action {
+            case .folderDeletion(let record):
+                updated = try await repository.mutateOrganizationCatalog { catalog in
+                    OrganizationEngine.undoFolderDeletion(record, activeDocumentIDs: activeDocIDs, in: &catalog)
+                }
+            case .tagDeletion(let tag, let docIDs):
+                updated = try await repository.mutateOrganizationCatalog { catalog in
+                    if catalog.tagsByID[tag.id] == nil &&
+                        !catalog.tagsByID.values.contains(where: { $0.comparisonKey == tag.comparisonKey }) {
+                        catalog.tagsByID[tag.id] = tag
+                    }
+                    let targetID = catalog.tagsByID[tag.id]?.id
+                        ?? catalog.tagsByID.values.first(where: { $0.comparisonKey == tag.comparisonKey })?.id
+                    if let targetID {
+                        for docID in docIDs where activeDocIDs.contains(docID) {
+                            var list = catalog.documentTagAssignments[docID] ?? []
+                            if !list.contains(targetID) {
+                                list.append(targetID)
+                                catalog.documentTagAssignments[docID] = list
+                            }
+                        }
+                    }
+                    catalog.revision += 1
+                    catalog.updatedAt = Date()
+                }
+            }
+            self.organization = updated
+            showBanner("Undid \(entry.label.lowercased()).")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func folder(for docID: UUID) -> FolderRecord? {
+        OrganizationEngine.folder(forDocument: docID, in: organization)
+    }
+
+    public func tags(for docID: UUID) -> [TagRecord] {
+        OrganizationEngine.tags(forDocument: docID, in: organization)
+    }
+
+    public func childFolders(of parentID: UUID?) -> [FolderRecord] {
+        OrganizationEngine.childFolders(of: parentID, in: organization)
+    }
+
+    public func breadcrumbPath(to folderID: UUID) -> [FolderRecord] {
+        OrganizationEngine.breadcrumbPath(to: folderID, in: organization)
+    }
+
+    public func allTags() -> [TagRecord] {
+        OrganizationEngine.allTags(in: organization)
+    }
+
+    public func folderDepth(_ folderID: UUID) -> Int {
+        OrganizationEngine.depth(of: folderID, in: organization)
+    }
+
+    public func activeDocumentCount(inFolder folderID: UUID, includeSubfolders: Bool = true) -> Int {
+        let validFolderIDs: Set<UUID> = includeSubfolders
+            ? OrganizationEngine.descendantFolderIDs(including: folderID, in: organization)
+            : [folderID]
+        return documents.filter { doc in
+            guard let fid = organization.documentFolderAssignments[doc.id] else { return false }
+            return validFolderIDs.contains(fid)
+        }.count
+    }
+
+    public var unfiledActiveDocumentCount: Int {
+        documents.filter { doc in
+            OrganizationEngine.folder(forDocument: doc.id, in: organization) == nil
+        }.count
+    }
+
+    @discardableResult
+    public func createFolder(
+        name: String,
+        parentID: UUID? = nil,
+        iconName: String = "folder.fill",
+        colorHex: String = "#1D3C34"
+    ) async throws -> FolderRecord {
+        let (updated, created): (OrganizationCatalog, FolderRecord) = try await repository.mutateOrganizationCatalog { catalog in
+            try OrganizationEngine.createFolder(
+                name: name,
+                parentID: parentID,
+                iconName: iconName,
+                colorHex: colorHex,
+                in: &catalog
+            )
+        }
+        self.organization = updated
+        showBanner("Created folder “\(created.name)”.")
+        return created
+    }
+
+    public func renameFolder(id: UUID, newName: String, iconName: String? = nil, colorHex: String? = nil) async {
+        do {
+            let updated = try await repository.mutateOrganizationCatalog { catalog in
+                try OrganizationEngine.renameFolder(
+                    id: id,
+                    newName: newName,
+                    iconName: iconName,
+                    colorHex: colorHex,
+                    in: &catalog
+                )
+            }
+            self.organization = updated
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func moveFolder(id: UUID, toParentID: UUID?) async {
+        do {
+            let updated = try await repository.mutateOrganizationCatalog { catalog in
+                try OrganizationEngine.moveFolder(id: id, toParentID: toParentID, in: &catalog)
+            }
+            self.organization = updated
+            showBanner("Moved folder.")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteFolder(id: UUID) async {
+        let folderName = organization.foldersByID[id]?.name ?? "Folder"
+        let parentName = organization.foldersByID[id]?.parentID.flatMap { organization.foldersByID[$0]?.name }
+        do {
+            let (updated, undoRecord): (OrganizationCatalog, FolderDeletionUndoRecord) = try await repository.mutateOrganizationCatalog { catalog in
+                try OrganizationEngine.deleteFolderWithUndo(id: id, in: &catalog)
+            }
+            self.organization = updated
+            pushOrganizationUndo(label: "Delete Folder", action: .folderDeletion(undoRecord))
+            let destLabel = parentName ?? "All Scans"
+            showBanner("Deleted “\(folderName)”. Your scans were kept in \(destLabel).", withOrganizationUndo: true)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func assignDocument(_ docID: UUID, toFolder folderID: UUID?) async {
+        do {
+            let updated = try await repository.mutateOrganizationCatalog { catalog in
+                try OrganizationEngine.assignDocument(docID, toFolder: folderID, in: &catalog)
+            }
+            self.organization = updated
+            if let folderID, let folder = updated.foldersByID[folderID] {
+                showBanner("Moved to “\(folder.name)”.")
+            } else {
+                showBanner("Removed from folder. Still in All Scans.")
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func createOrFindTag(name: String, colorHex: String = "#1D3C34") async -> TagRecord? {
+        do {
+            let (updated, tag): (OrganizationCatalog, TagRecord) = try await repository.mutateOrganizationCatalog { catalog in
+                try OrganizationEngine.createOrFindTag(name: name, colorHex: colorHex, in: &catalog)
+            }
+            self.organization = updated
+            return tag
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func renameTag(id: UUID, newName: String) async {
+        do {
+            let updated = try await repository.mutateOrganizationCatalog { catalog in
+                _ = try OrganizationEngine.renameTag(id: id, newName: newName, in: &catalog)
+            }
+            self.organization = updated
+            showBanner("Updated tag.")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteTag(id: UUID) async {
+        guard let deletedTag = organization.tagsByID[id] else { return }
+        let affectedDocs = organization.documentTagAssignments.compactMap { docID, tids in
+            tids.contains(id) ? docID : nil
+        }
+        do {
+            let updated = try await repository.mutateOrganizationCatalog { catalog in
+                try OrganizationEngine.deleteTag(id: id, in: &catalog)
+            }
+            self.organization = updated
+            pushOrganizationUndo(label: "Delete Tag", action: .tagDeletion(tag: deletedTag, documentIDs: affectedDocs))
+            showBanner("Removed tag. Your scans were kept.", withOrganizationUndo: true)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func toggleTag(_ tagID: UUID, forDocument docID: UUID) async {
+        do {
+            let updated = try await repository.mutateOrganizationCatalog { catalog in
+                try OrganizationEngine.toggleTag(tagID, forDocument: docID, in: &catalog)
+            }
+            self.organization = updated
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func setTags(_ tagIDs: [UUID], forDocument docID: UUID) async {
+        do {
+            let updated = try await repository.mutateOrganizationCatalog { catalog in
+                OrganizationEngine.setTags(tagIDs, forDocument: docID, in: &catalog)
+            }
+            self.organization = updated
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -574,12 +930,15 @@ public final class PaperkeepStore {
         return nil
     }
 
-    public func showBanner(_ text: String) {
+    public func showBanner(_ text: String, withOrganizationUndo: Bool = false) {
         bannerMessage = text
+        bannerUndoOrganizationAction = withOrganizationUndo
+        let duration: Double = withOrganizationUndo ? 6.0 : 3.5
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(3.5))
+            try? await Task.sleep(for: .seconds(duration))
             if self?.bannerMessage == text {
                 self?.bannerMessage = nil
+                self?.bannerUndoOrganizationAction = false
             }
         }
     }

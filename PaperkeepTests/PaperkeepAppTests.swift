@@ -211,7 +211,11 @@ final class PaperkeepAppTests: XCTestCase {
         let exported = try await restartedStore.exportSearchablePDF(docID: doc.id)
         XCTAssertEqual(exported.pageCount, 1)
         let txt = (PDFDocument(url: exported.fileURL)?.string ?? "").uppercased()
-        XCTAssertTrue(txt.contains("PHARMACY"), "Undone page must retain original pixels & OCR across restart!")
+        let p0 = restartedStore.document(id: doc.id)?.pages.first
+        XCTAssertTrue(
+            txt.contains("PHARMACY"),
+            "Undone page must retain original pixels & OCR across restart! txt='\(txt)' ocrRev=\(String(describing: p0?.ocrRevision)) procRev=\(String(describing: p0?.edits.processingRevision)) crop=\(String(describing: p0?.edits.cropQuad)) searchablePages=\(exported.includedSearchableTextPages)"
+        )
     }
 
     func testPrivacyManifestDeclaresZeroTrackingAndZeroDataCollection() throws {
@@ -222,5 +226,68 @@ final class PaperkeepAppTests: XCTestCase {
         XCTAssertEqual(plist["NSPrivacyTracking"] as? Bool, false)
         XCTAssertTrue((plist["NSPrivacyTrackingDomains"] as? [Any])?.isEmpty == true)
         XCTAssertTrue((plist["NSPrivacyCollectedDataTypes"] as? [Any])?.isEmpty == true)
+    }
+
+    // MARK: - 4. M7 Red Team: Folders, Tags, Concurrent OCR Safety, Trash Restore & Single-Undo Signature
+
+    @MainActor
+    func testM7FoldersTagsConcurrentOCRSafetyTrashRestoreAndSingleUndoSignature() async throws {
+        let (store, tmpDir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        await store.bootstrap()
+
+        // 1. Create folder + scan inside it while OCR runs asynchronously
+        let medical = try await store.createFolder(name: "Medical")
+        let doc = try await store.createDocument(title: "Clinic Receipt", folderID: medical.id)
+        let (_, page) = try await store.appendCapturedPage(to: doc.id, jpegData: renderTestReceiptJPEG())
+
+        // Assign a tag & move to a child folder WHILE OCR is actively running!
+        let bills = try await store.createFolder(name: "Bills", parentID: medical.id)
+        await store.assignDocument(doc.id, toFolder: bills.id)
+        let createdTag = await store.createOrFindTag(name: "Urgent")
+        let urgentTag = try XCTUnwrap(createdTag)
+        await store.toggleTag(urgentTag.id, forDocument: doc.id)
+
+        // Wait for background OCR to finish
+        let deadline = Date().addingTimeInterval(8.0)
+        while store.processingPageIDs.contains(page.id) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+
+        // Astra Gate #22: Concurrent OCR completion MUST NEVER revert folder or tag assignments!
+        XCTAssertEqual(store.folder(for: doc.id)?.id, bills.id)
+        XCTAssertEqual(store.tags(for: doc.id).map(\.id), [urgentTag.id])
+
+        // 2. Astra Gate #21: Trash doc -> delete its folder -> restore doc from Trash -> doc safely visible in All Scans!
+        await store.moveToTrash(docID: doc.id)
+        await store.deleteFolder(id: bills.id)
+        await store.restoreFromTrash(docID: doc.id)
+        XCTAssertEqual(store.documents.count, 1)
+        // Because bills was reparented to medical, doc's assignment moved to medical cleanly!
+        XCTAssertEqual(store.folder(for: doc.id)?.id, medical.id)
+
+        // Delete top-level medical -> Undo restores medical AND doc assignment!
+        await store.deleteFolder(id: medical.id)
+        XCTAssertNil(store.folder(for: doc.id))
+        XCTAssertEqual(store.documents.count, 1, "Deleting folder must NEVER delete scans!")
+        XCTAssertTrue(store.canUndoOrganization)
+        await store.undoOrganization()
+        XCTAssertEqual(store.folder(for: doc.id)?.id, medical.id)
+
+        // 3. Signature single-transaction move + single Undo restores exact original placement!
+        let initialRect = NormalizedRect(x: 0.20, y: 0.15, width: 0.35, height: 0.12)
+        let movedRect = NormalizedRect(x: 0.55, y: 0.70, width: 0.40, height: 0.14)
+        let sig = SignaturePlacement(
+            strokes: [SignatureStroke(points: [NormalizedPoint(x: 0.1, y: 0.2), NormalizedPoint(x: 0.9, y: 0.8)])],
+            placementRect: initialRect,
+            inkHex: "#1646A0"
+        )
+        await store.addSignature(docID: doc.id, pageID: page.id, signature: sig)
+        await store.updateSignature(docID: doc.id, pageID: page.id, signatureID: sig.id, placementRect: movedRect)
+        XCTAssertEqual(store.document(id: doc.id)?.pages[0].edits.signatures[0].placementRect, movedRect)
+
+        // Single Undo restores exact initial placement!
+        await store.undo(docID: doc.id)
+        XCTAssertEqual(store.document(id: doc.id)?.pages[0].edits.signatures[0].placementRect, initialRect)
     }
 }

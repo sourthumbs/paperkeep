@@ -17,8 +17,21 @@ public struct HomeLibraryView: View {
         let documentID: UUID
     }
 
+    private enum FolderScope: Equatable {
+        case allScans
+        case unfiled
+        case folder(UUID)
+    }
+
     @State private var navigationPath: [UUID] = []
     @State private var activeCameraSession: ActiveCameraSession?
+    @State private var folderScope: FolderScope = .allScans
+    @State private var selectedTagFilterIDs: Set<UUID> = []
+    @State private var showingFolderManager = false
+    @State private var showingTagFilter = false
+    @State private var showingNewSubfolderSheet = false
+    @State private var documentPendingFolderPicker: ScanDocument?
+    @State private var documentPendingTags: ScanDocument?
     @State private var showingImportDialog = false
     @State private var showingPhotoPicker = false
     @State private var showingFilePicker = false
@@ -37,15 +50,52 @@ public struct HomeLibraryView: View {
         self.store = store
     }
 
+    private var activeFolder: FolderRecord? {
+        if case .folder(let id) = folderScope {
+            return store.organization.foldersByID[id]
+        }
+        return nil
+    }
+
     private var filteredDocuments: [ScanDocument] {
+        var result = store.documents
+
+        // 1. Folder scope filter (All Scans ALWAYS returns every active document!)
+        switch folderScope {
+        case .allScans:
+            break
+        case .unfiled:
+            result = result.filter { store.folder(for: $0.id) == nil }
+        case .folder(let fid):
+            if store.organization.foldersByID[fid] != nil {
+                let validIDs = OrganizationEngine.descendantFolderIDs(including: fid, in: store.organization)
+                result = result.filter { doc in
+                    guard let assigned = store.organization.documentFolderAssignments[doc.id] else { return false }
+                    return validIDs.contains(assigned)
+                }
+            }
+        }
+
+        // 2. Active tag filters (AND across selected tags)
+        let validSelectedTags = selectedTagFilterIDs.filter { store.organization.tagsByID[$0] != nil }
+        if !validSelectedTags.isEmpty {
+            result = result.filter { doc in
+                let docTags = Set(store.tags(for: doc.id).map(\.id))
+                return validSelectedTags.isSubset(of: docTags)
+            }
+        }
+
+        // 3. Search text across title, kind, receipt, contact, folder name, and tag names
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.documents }
-        return store.documents.filter { doc in
+        guard !q.isEmpty else { return result }
+        return result.filter { doc in
             if doc.title.lowercased().contains(q) { return true }
             if doc.kind.plainEnglishLabel.lowercased().contains(q) { return true }
             if let merchant = doc.receiptInfo?.merchant, merchant.lowercased().contains(q) { return true }
             if let total = doc.receiptInfo?.totalAmount, total.lowercased().contains(q) { return true }
             if let name = doc.contactInfo?.fullName, name.lowercased().contains(q) { return true }
+            if let folder = store.folder(for: doc.id), folder.name.lowercased().contains(q) { return true }
+            if store.tags(for: doc.id).contains(where: { $0.displayName.lowercased().contains(q) }) { return true }
             return false
         }
     }
@@ -61,6 +111,7 @@ public struct HomeLibraryView: View {
                         headerBar
                         giantScanHeroButton
                         importActionRow
+                        folderNavigationStrip
                         recentScansSection
                     }
                     .padding(.horizontal, 20)
@@ -69,9 +120,15 @@ public struct HomeLibraryView: View {
                 }
 
                 if let banner = store.bannerMessage {
-                    CalmToastBanner(message: banner)
-                        .padding(.bottom, 18)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    CalmToastBanner(
+                        message: banner,
+                        actionTitle: store.bannerUndoOrganizationAction && store.canUndoOrganization ? "Undo" : nil,
+                        onAction: {
+                            Task { await store.undoOrganization() }
+                        }
+                    )
+                    .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .animation(PaperkeepTheme.sheetCalmAnimation(reduceMotion: reduceMotion), value: store.bannerMessage)
@@ -136,6 +193,56 @@ public struct HomeLibraryView: View {
         }
         .sheet(isPresented: $showingSettings) {
             SettingsTrashView(store: store)
+        }
+        .sheet(isPresented: $showingFolderManager) {
+            FolderManagerSheet(
+                store: store,
+                onSelectFolder: { fid in
+                    folderScope = fid.map { .folder($0) } ?? .allScans
+                },
+                onSelectUnfiled: {
+                    folderScope = .unfiled
+                },
+                onDismiss: { showingFolderManager = false }
+            )
+        }
+        .sheet(isPresented: $showingTagFilter) {
+            TagFilterSheet(store: store, selectedTagIDs: $selectedTagFilterIDs) {
+                showingTagFilter = false
+            }
+        }
+        .sheet(isPresented: $showingNewSubfolderSheet) {
+            let parent = activeFolder
+            FolderEditorSheet(
+                title: parent == nil ? "New Folder" : "New Subfolder",
+                parentFolderName: parent?.name,
+                onSave: { name, icon, hex in
+                    showingNewSubfolderSheet = false
+                    Task {
+                        if let created = try? await store.createFolder(name: name, parentID: parent?.id, iconName: icon, colorHex: hex) {
+                            folderScope = .folder(created.id)
+                        }
+                    }
+                },
+                onCancel: { showingNewSubfolderSheet = false }
+            )
+        }
+        .sheet(item: $documentPendingFolderPicker) { doc in
+            DocumentFolderPickerSheet(store: store, documentID: doc.id) {
+                documentPendingFolderPicker = nil
+            }
+        }
+        .sheet(item: $documentPendingTags) { doc in
+            DocumentTagsSheet(store: store, documentID: doc.id) {
+                documentPendingTags = nil
+            }
+        }
+        .onChange(of: store.organization.revision) { _, _ in
+            // If current folder was deleted, return cleanly to All Scans so nothing appears empty/broken!
+            if case .folder(let id) = folderScope, store.organization.foldersByID[id] == nil {
+                folderScope = .allScans
+            }
+            selectedTagFilterIDs = selectedTagFilterIDs.filter { store.organization.tagsByID[$0] != nil }
         }
         .alert("Rename Scan", isPresented: Binding(
             get: { documentPendingRename != nil },
@@ -239,7 +346,7 @@ public struct HomeLibraryView: View {
                                 .font(.title3.weight(.bold))
                                 .foregroundStyle(PaperkeepTheme.forestOnPrimary.opacity(0.85))
                         }
-                        Text("Documents, receipts, cards, or books")
+                        Text(activeFolder.map { "Saving into “\($0.name)”" } ?? "Documents, receipts, cards, or books")
                             .font(.callout)
                             .foregroundStyle(PaperkeepTheme.forestOnPrimary.opacity(0.90))
                             .fixedSize(horizontal: false, vertical: true)
@@ -259,7 +366,7 @@ public struct HomeLibraryView: View {
                             Text("Scan")
                                 .font(.title.weight(.bold))
                                 .foregroundStyle(PaperkeepTheme.forestOnPrimary)
-                            Text("Documents, receipts, cards, or books")
+                            Text(activeFolder.map { "Saving into “\($0.name)”" } ?? "Documents, receipts, cards, or books")
                                 .font(.callout)
                                 .foregroundStyle(PaperkeepTheme.forestOnPrimary.opacity(0.88))
                                 .fixedSize(horizontal: false, vertical: true)
@@ -329,18 +436,206 @@ public struct HomeLibraryView: View {
         .accessibilityIdentifier("home.importButton")
     }
 
+    // MARK: - Calm Folder Strip & Breadcrumbs (Single Row, Elderly-First!)
+
+    private var folderNavigationStrip: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    folderPill(
+                        title: "All Scans",
+                        icon: nil,
+                        isSelected: folderScope == .allScans
+                    ) {
+                        folderScope = .allScans
+                    }
+
+                    let topFolders = store.childFolders(of: nil)
+                    if !topFolders.isEmpty {
+                        folderPill(
+                            title: "Unfiled",
+                            icon: nil,
+                            isSelected: folderScope == .unfiled
+                        ) {
+                            folderScope = .unfiled
+                        }
+                    }
+
+                    ForEach(topFolders) { folder in
+                        let isSelected: Bool = {
+                            guard let active = activeFolder else { return false }
+                            let path = store.breadcrumbPath(to: active.id)
+                            return path.first?.id == folder.id
+                        }()
+                        folderPill(
+                            title: folder.name,
+                            icon: folder.iconName,
+                            accentHex: folder.colorHex,
+                            isSelected: isSelected
+                        ) {
+                            folderScope = .folder(folder.id)
+                        }
+                    }
+
+                    Button {
+                        showingFolderManager = true
+                    } label: {
+                        Label(topFolders.isEmpty ? "Folders" : "More", systemImage: "folder.badge.plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PaperkeepTheme.inkPrimary)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 42)
+                            .background(Capsule().fill(PaperkeepTheme.surface))
+                            .overlay(Capsule().strokeBorder(PaperkeepTheme.hairline, lineWidth: 1))
+                    }
+
+                    if !store.allTags().isEmpty || !selectedTagFilterIDs.isEmpty {
+                        Button {
+                            showingTagFilter = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "tag.fill")
+                                Text(selectedTagFilterIDs.isEmpty ? "Filter" : "Tags (\(selectedTagFilterIDs.count))")
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(selectedTagFilterIDs.isEmpty ? PaperkeepTheme.inkPrimary : PaperkeepTheme.forestOnPrimary)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 42)
+                            .background(Capsule().fill(selectedTagFilterIDs.isEmpty ? PaperkeepTheme.surface : PaperkeepTheme.forestPrimary))
+                            .overlay(Capsule().strokeBorder(selectedTagFilterIDs.isEmpty ? PaperkeepTheme.hairline : Color.clear, lineWidth: 1))
+                        }
+                    }
+                }
+            }
+
+            // Collapsible Breadcrumbs + Subfolder strip when inside a folder
+            if let currentFolder = activeFolder {
+                let path = store.breadcrumbPath(to: currentFolder.id)
+                let children = store.childFolders(of: currentFolder.id)
+                let currentDepth = store.folderDepth(currentFolder.id)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        // Graceful compact parent link at AX5 Dynamic Type!
+                        Button {
+                            if let parentID = currentFolder.parentID {
+                                folderScope = .folder(parentID)
+                            } else {
+                                folderScope = .allScans
+                            }
+                        } label: {
+                            let parentTitle = currentFolder.parentID.flatMap { store.organization.foldersByID[$0]?.name } ?? "All Scans"
+                            Label("Back to \(parentTitle)", systemImage: "chevron.left")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PaperkeepTheme.forestPrimary)
+                        }
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                Button("All Scans") { folderScope = .allScans }
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(PaperkeepTheme.inkSecondary)
+                                ForEach(path) { node in
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(PaperkeepTheme.inkSecondary.opacity(0.6))
+                                    Button(node.name) {
+                                        folderScope = .folder(node.id)
+                                    }
+                                    .font(.footnote.weight(node.id == currentFolder.id ? .bold : .semibold))
+                                    .foregroundStyle(node.id == currentFolder.id ? PaperkeepTheme.inkPrimary : PaperkeepTheme.inkSecondary)
+                                }
+                            }
+                        }
+                    }
+
+                    if !children.isEmpty || currentDepth < OrganizationCatalog.maxFolderDepth {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(children) { sub in
+                                    Button {
+                                        folderScope = .folder(sub.id)
+                                    } label: {
+                                        Label(sub.name, systemImage: sub.iconName)
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundStyle(PaperkeepTheme.inkPrimary)
+                                            .padding(.horizontal, 12)
+                                            .frame(minHeight: 36)
+                                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(PaperkeepTheme.surface))
+                                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(PaperkeepTheme.hairline, lineWidth: 1))
+                                    }
+                                }
+
+                                if currentDepth < OrganizationCatalog.maxFolderDepth {
+                                    Button {
+                                        showingNewSubfolderSheet = true
+                                    } label: {
+                                        Label("Subfolder", systemImage: "plus")
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundStyle(PaperkeepTheme.forestPrimary)
+                                            .padding(.horizontal, 12)
+                                            .frame(minHeight: 36)
+                                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(PaperkeepTheme.surfaceSubtle))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private func folderPill(
+        title: String,
+        icon: String?,
+        accentHex: String? = nil,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let icon {
+                    Image(systemName: icon)
+                        .foregroundStyle(
+                            isSelected ? PaperkeepTheme.forestOnPrimary :
+                                (accentHex.map { Color.fromSRGBHex($0) } ?? PaperkeepTheme.forestPrimary)
+                        )
+                }
+                Text(title)
+                    .lineLimit(1)
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(isSelected ? PaperkeepTheme.forestOnPrimary : PaperkeepTheme.inkPrimary)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 42)
+            .background(Capsule().fill(isSelected ? PaperkeepTheme.forestPrimary : PaperkeepTheme.surface))
+            .overlay(Capsule().strokeBorder(isSelected ? Color.clear : PaperkeepTheme.hairline, lineWidth: 1))
+        }
+        .buttonStyle(PaperkeepTactileButtonStyle())
+    }
+
     // MARK: - Recent Scans List (Single Column, 64pt+ Rows, Safe Trash)
+
+    private var sectionHeadingTitle: String {
+        switch folderScope {
+        case .allScans: return "Recent Scans"
+        case .unfiled: return "Unfiled Scans"
+        case .folder: return activeFolder?.name ?? "Recent Scans"
+        }
+    }
 
     private var recentScansSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Recent Scans")
+                Text(sectionHeadingTitle)
                     .font(.title2.weight(.bold))
                     .foregroundStyle(PaperkeepTheme.inkPrimary)
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
-                if !store.documents.isEmpty {
-                    Text("\(store.documents.count)")
+                if !filteredDocuments.isEmpty {
+                    Text("\(filteredDocuments.count)")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(PaperkeepTheme.inkSecondary)
                         .padding(.horizontal, 10)
@@ -391,23 +686,42 @@ public struct HomeLibraryView: View {
         .padding(.top, 4)
     }
 
+    private var isFilteredView: Bool {
+        folderScope != .allScans || !selectedTagFilterIDs.isEmpty || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var emptyScansCard: some View {
         VStack(spacing: 14) {
-            Image(systemName: "doc.richtext")
+            Image(systemName: isFilteredView ? "line.3.horizontal.decrease.circle" : "doc.richtext")
                 .font(.system(size: 40))
                 .foregroundStyle(PaperkeepTheme.warmGold)
-            Text(searchQuery.isEmpty ? "No scans yet" : "No matching scans")
+
+            Text(emptyStateHeading)
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(PaperkeepTheme.inkPrimary)
-            Text(
-                searchQuery.isEmpty
-                    ? "Tap the big Scan button above to scan a letter, receipt, Medicare card, or book page. Everything stays privately on your iPhone."
-                    : "Try searching with another word from the document title."
-            )
-            .font(.callout)
-            .foregroundStyle(PaperkeepTheme.inkSecondary)
-            .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
+
+            Text(emptyStateMessage)
+                .font(.callout)
+                .foregroundStyle(PaperkeepTheme.inkSecondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if isFilteredView {
+                Button {
+                    folderScope = .allScans
+                    selectedTagFilterIDs.removeAll()
+                    searchQuery = ""
+                } label: {
+                    Text("Show All Scans")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(PaperkeepTheme.forestOnPrimary)
+                        .padding(.horizontal, 22)
+                        .frame(minHeight: 48)
+                        .background(Capsule().fill(PaperkeepTheme.forestPrimary))
+                }
+                .buttonStyle(PaperkeepTactileButtonStyle())
+                .padding(.top, 4)
+            }
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 34)
@@ -420,6 +734,32 @@ public struct HomeLibraryView: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(PaperkeepTheme.hairline, lineWidth: 1)
         )
+    }
+
+    private var emptyStateHeading: String {
+        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !selectedTagFilterIDs.isEmpty {
+            return "No scans match these filters"
+        }
+        if let folder = activeFolder {
+            return "No scans in “\(folder.name)”"
+        }
+        if folderScope == .unfiled {
+            return "No unfiled scans"
+        }
+        return "No scans yet"
+    }
+
+    private var emptyStateMessage: String {
+        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !selectedTagFilterIDs.isEmpty {
+            return "Your scans are still safe. Clear your search or tag filter to see everything."
+        }
+        if let folder = activeFolder {
+            return "Tap Scan above to save a new document directly into “\(folder.name)”, or move existing scans here."
+        }
+        if folderScope == .unfiled {
+            return "Every scan is currently organized inside a folder."
+        }
+        return "Tap the big Scan button above to scan a letter, receipt, Medicare card, or book page. Everything stays privately on your iPhone."
     }
 
     @ViewBuilder
@@ -488,6 +828,28 @@ public struct HomeLibraryView: View {
                                     .font(.subheadline)
                                     .foregroundStyle(PaperkeepTheme.inkSecondary)
                                     .lineLimit(2)
+
+                                let docFolder = store.folder(for: doc.id)
+                                let docTags = store.tags(for: doc.id)
+                                if docFolder != nil || !docTags.isEmpty {
+                                    HStack(spacing: 6) {
+                                        if let f = docFolder {
+                                            Label(f.name, systemImage: f.iconName)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(Color.fromSRGBHex(f.colorHex))
+                                                .lineLimit(1)
+                                        }
+                                        ForEach(docTags.prefix(2)) { t in
+                                            Text("#\(t.displayName)")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(PaperkeepTheme.inkSecondary)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(Capsule().fill(PaperkeepTheme.surfaceSubtle))
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
                             }
 
                             Spacer(minLength: 4)
@@ -519,6 +881,18 @@ public struct HomeLibraryView: View {
                 navigationPath.append(doc.id)
             } label: {
                 Label("Open Scan", systemImage: "doc.text.magnifyingglass")
+            }
+
+            Button {
+                documentPendingFolderPicker = doc
+            } label: {
+                Label("Move to Folder", systemImage: "folder")
+            }
+
+            Button {
+                documentPendingTags = doc
+            } label: {
+                Label("Tags", systemImage: "tag")
             }
 
             Button {
@@ -560,9 +934,10 @@ public struct HomeLibraryView: View {
     // MARK: - Actions
 
     private func startNewScanSession() {
+        selectedTagFilterIDs.removeAll()
         Task {
             do {
-                let draft = try await store.createDocument()
+                let draft = try await store.createDocument(folderID: activeFolder?.id)
                 activeCameraSession = ActiveCameraSession(documentID: draft.id)
             } catch {
                 store.showBanner("Could not start scanner.")
@@ -602,7 +977,8 @@ public struct HomeLibraryView: View {
             guard !payloads.isEmpty else { return }
             let doc = try await store.appendImportedPayloads(
                 suggestedTitle: payloads.count == 1 ? "Imported Photo" : "Imported Photos",
-                payloads: payloads
+                payloads: payloads,
+                folderID: activeFolder?.id
             )
             navigationPath.append(doc.id)
         } catch {
@@ -624,7 +1000,8 @@ public struct HomeLibraryView: View {
             guard !allPayloads.isEmpty else { return }
             let doc = try await store.appendImportedPayloads(
                 suggestedTitle: firstTitle,
-                payloads: allPayloads
+                payloads: allPayloads,
+                folderID: activeFolder?.id
             )
             navigationPath.append(doc.id)
         } catch {

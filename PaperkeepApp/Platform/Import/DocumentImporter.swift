@@ -134,7 +134,7 @@ public enum DocumentImporter {
                 guard let singleBytes = singleDoc.dataRepresentation(), !singleBytes.isEmpty else {
                     throw DocumentImportError.unreadableFile
                 }
-                let thumb = page.thumbnail(of: CGSize(width: 480, height: 640), for: .cropBox)
+                let thumb = page.thumbnail(of: CGSize(width: 960, height: 1280), for: .cropBox)
                 let thumbData = thumb.jpegData(compressionQuality: 0.78)
                 let bounds = page.bounds(for: .cropBox)
                 let rot = abs(page.rotation) % 360

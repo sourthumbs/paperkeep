@@ -76,6 +76,14 @@ public actor DocumentRepository {
 
     // MARK: - Paths (Revision-Addressed Immutable Assets!)
 
+    public nonisolated var organizationURL: URL {
+        rootURL.appendingPathComponent("organization.json")
+    }
+
+    public nonisolated var organizationBackupURL: URL {
+        rootURL.appendingPathComponent("organization.lastgood.json")
+    }
+
     public nonisolated func documentDirectory(for docID: UUID) -> URL {
         documentsURL.appendingPathComponent(docID.uuidString, isDirectory: true)
     }
@@ -431,6 +439,112 @@ public actor DocumentRepository {
         if fm.fileExists(atPath: dir.path) {
             try fm.removeItem(at: dir)
         }
+        var catalog = loadOrganizationCatalog()
+        let beforeRev = catalog.revision
+        OrganizationEngine.purgeDocumentReferences(docID: id, in: &catalog)
+        if catalog.revision != beforeRev {
+            try? saveOrganizationCatalog(catalog)
+        }
+    }
+
+    // MARK: - Single Authoritative Organization Catalog (Atomic `organization.json`)
+
+    public enum OrganizationLoadStatus: Equatable, Sendable {
+        case clean
+        case recoveredFromBackup
+        case quarantinedCorrupt
+        case unsupportedFutureSchema(Int)
+    }
+
+    public struct OrganizationLoadResult: Sendable {
+        public let catalog: OrganizationCatalog
+        public let status: OrganizationLoadStatus
+    }
+
+    /// Loads and reconciles `organization.json` without EVER silently clobbering corrupt or future-schema files (M7.1 P0.5).
+    /// - Missing file -> clean empty catalog.
+    /// - Unsupported future schemaVersion -> leaves disk untouched and returns read-only empty catalog.
+    /// - Corrupt JSON -> attempts recovery from `organization.lastgood.json`, otherwise quarantines corrupt file cleanly.
+    /// All active documents ALWAYS remain 100% discoverable via `listDocuments()` regardless of catalog status!
+    public func loadOrganizationCatalogWithStatus() -> OrganizationLoadResult {
+        let url = organizationURL
+        guard fm.fileExists(atPath: url.path) else {
+            return OrganizationLoadResult(catalog: .empty, status: .clean)
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            let decoded = try decoder.decode(OrganizationCatalog.self, from: data)
+            if decoded.schemaVersion > OrganizationCatalog.currentSchemaVersion {
+                return OrganizationLoadResult(
+                    catalog: .empty,
+                    status: .unsupportedFutureSchema(decoded.schemaVersion)
+                )
+            }
+            return OrganizationLoadResult(
+                catalog: OrganizationEngine.reconciled(decoded),
+                status: .clean
+            )
+        } catch {
+            // Preserve the damaged file for forensics without ever silently overwriting it!
+            let stamp = Int(Date().timeIntervalSince1970)
+            let corruptCopy = rootURL.appendingPathComponent("organization.corrupt.\(stamp).json")
+            try? fm.moveItem(at: url, to: corruptCopy)
+
+            // Attempt recovery from last known-good mirror if present
+            if fm.fileExists(atPath: organizationBackupURL.path),
+               let backupData = try? Data(contentsOf: organizationBackupURL),
+               let recovered = try? decoder.decode(OrganizationCatalog.self, from: backupData),
+               recovered.schemaVersion <= OrganizationCatalog.currentSchemaVersion {
+                let healed = OrganizationEngine.reconciled(recovered)
+                try? writeAtomic(backupData, to: url)
+                return OrganizationLoadResult(catalog: healed, status: .recoveredFromBackup)
+            }
+            return OrganizationLoadResult(catalog: .empty, status: .quarantinedCorrupt)
+        }
+    }
+
+    public func loadOrganizationCatalog() -> OrganizationCatalog {
+        loadOrganizationCatalogWithStatus().catalog
+    }
+
+    public func saveOrganizationCatalog(_ catalog: OrganizationCatalog) throws {
+        // Never overwrite an on-disk file belonging to a newer unsupported schema version!
+        if fm.fileExists(atPath: organizationURL.path),
+           let existingData = try? Data(contentsOf: organizationURL),
+           let existing = try? decoder.decode(OrganizationCatalog.self, from: existingData),
+           existing.schemaVersion > OrganizationCatalog.currentSchemaVersion {
+            throw RepositoryError.ioFailure("Folders were saved by a newer version of Paperkeep. Please update the app before changing folders.")
+        }
+        let reconciled = OrganizationEngine.reconciled(catalog)
+        let data = try encoder.encode(reconciled)
+        try writeAtomic(data, to: organizationURL)
+        try? writeAtomic(data, to: organizationBackupURL)
+    }
+
+    @discardableResult
+    public func mutateOrganizationCatalog<T: Sendable>(
+        _ transform: @Sendable (inout OrganizationCatalog) throws -> T
+    ) throws -> (catalog: OrganizationCatalog, value: T) {
+        let loaded = loadOrganizationCatalogWithStatus()
+        if case .unsupportedFutureSchema = loaded.status {
+            throw RepositoryError.ioFailure("Folders were saved by a newer version of Paperkeep. Please update the app before changing folders.")
+        }
+        var catalog = loaded.catalog
+        let result = try transform(&catalog)
+        let reconciled = OrganizationEngine.reconciled(catalog)
+        try saveOrganizationCatalog(reconciled)
+        return (reconciled, result)
+    }
+
+    @discardableResult
+    public func mutateOrganizationCatalog(
+        _ transform: @Sendable (inout OrganizationCatalog) throws -> Void
+    ) throws -> OrganizationCatalog {
+        let (catalog, _) = try mutateOrganizationCatalog { cat -> Bool in
+            try transform(&cat)
+            return true
+        }
+        return catalog
     }
 
     // MARK: - Startup Crash Recovery (Respecting Deletion Tombstones P0.4!)
