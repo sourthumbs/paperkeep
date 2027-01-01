@@ -52,7 +52,7 @@ public struct CropEditorSheet: View {
                         Text("Reset")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(PaperkeepTheme.inkPrimary)
-                            .frame(width: 84, minHeight: 54)
+                            .frame(minWidth: 84, minHeight: 54)
                             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(PaperkeepTheme.surface))
                             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(PaperkeepTheme.hairline, lineWidth: 1))
                     }

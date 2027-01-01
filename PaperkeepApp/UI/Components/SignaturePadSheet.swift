@@ -125,7 +125,7 @@ public struct SignaturePadSheet: View {
                         Text("Clear")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(strokes.isEmpty ? PaperkeepTheme.inkSecondary.opacity(0.4) : PaperkeepTheme.inkPrimary)
-                            .frame(width: 82, minHeight: 54)
+                            .frame(minWidth: 82, minHeight: 54)
                             .background(RoundedRectangle(cornerRadius: 16).fill(PaperkeepTheme.surface))
                             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(PaperkeepTheme.hairline, lineWidth: 1))
                     }
