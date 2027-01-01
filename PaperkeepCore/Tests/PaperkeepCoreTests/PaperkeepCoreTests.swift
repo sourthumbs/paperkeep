@@ -1771,19 +1771,21 @@ final class PaperkeepCoreTests: XCTestCase {
         XCTAssertEqual(mirrorCheck.status, .recoveredFromBackup)
         XCTAssertEqual(mirrorCheck.catalog.foldersByID.values.first?.name, "Mirror Survivor")
 
-        // Missing primary + corrupt mirror MUST return `.quarantinedCorrupt` and block backup!
+        // Missing primary + corrupt mirror MUST return `.quarantinedCorrupt` and block backup on BOTH 1st AND 2nd attempt!
         try FileManager.default.removeItem(at: phoneD.organizationURL)
         try Data("{corrupt mirror".utf8).write(to: phoneD.organizationBackupURL)
-        do {
-            _ = try await VaultBackupEngine.createBackup(
-                repository: phoneD,
-                destinationURL: dirD.appendingPathComponent("corrupt_mirror.paperkeep"),
-                password: "Pass1234!",
-                kdfIterations: 100_000
-            )
-            XCTFail("P0.5: Missing primary + corrupt mirror must block backup!")
-        } catch {
-            // Expected fail-closed block!
+        for attempt in 1...2 {
+            do {
+                _ = try await VaultBackupEngine.createBackup(
+                    repository: phoneD,
+                    destinationURL: dirD.appendingPathComponent("corrupt_mirror_\(attempt).paperkeep"),
+                    password: "Pass1234!",
+                    kdfIterations: 100_000
+                )
+                XCTFail("P0.5: Missing primary + corrupt mirror must block backup on attempt \(attempt)!")
+            } catch {
+                // Expected persistent fail-closed block!
+            }
         }
 
         // Missing primary + future-schema mirror MUST return `.unsupportedFutureSchema(99)` and block backup!

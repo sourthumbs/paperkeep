@@ -643,16 +643,15 @@ public actor DocumentRepository {
         public let status: OrganizationLoadStatus
     }
 
-    /// Loads and reconciles `organization.json` without EVER silently clobbering corrupt or future-schema files (M7.1 P0.5).
-    /// - Missing file -> clean empty catalog.
-    /// - Unsupported future schemaVersion -> leaves disk untouched and returns read-only empty catalog.
-    /// - Corrupt JSON -> attempts recovery from `organization.lastgood.json`, otherwise quarantines corrupt file cleanly.
-    /// All active documents ALWAYS remain 100% discoverable via `listDocuments()` regardless of catalog status!
+    /// Loads and reconciles `organization.json` without EVER silently clobbering corrupt or future-schema files (M7.1 P0.5 + M8.1 P0.5).
+    /// - Missing primary AND missing mirror -> clean empty catalog.
+    /// - Unsupported future schemaVersion (in primary or mirror) -> leaves disk untouched and returns `.unsupportedFutureSchema`.
+    /// - Corrupt primary with valid mirror -> auto-recovers from mirror (`.recoveredFromBackup`).
+    /// - Corrupt primary or corrupt mirror with no valid fallback -> preserves forensic copy AND leaves corrupt file in place
+    ///   so repeated reads/backups deterministically return `.quarantinedCorrupt` until explicit `saveOrganizationCatalog` recovery!
     public func loadOrganizationCatalogWithStatus() -> OrganizationLoadResult {
         let url = organizationURL
         guard fm.fileExists(atPath: url.path) else {
-            // M8.1 P0.5: Return `.clean` ONLY when NEITHER primary nor mirror exists!
-            // If mirror exists, recover valid mirror, preserve future schema, or quarantine corrupt mirror (fail closed!).
             guard fm.fileExists(atPath: organizationBackupURL.path) else {
                 return OrganizationLoadResult(catalog: .empty, status: .clean)
             }
@@ -669,9 +668,7 @@ public actor DocumentRepository {
                 try? writeAtomic(backupData, to: url)
                 return OrganizationLoadResult(catalog: healed, status: .recoveredFromBackup)
             } catch {
-                let stamp = Int(Date().timeIntervalSince1970)
-                let corruptCopy = rootURL.appendingPathComponent("organization.mirror.corrupt.\(stamp).json")
-                try? fm.moveItem(at: organizationBackupURL, to: corruptCopy)
+                preserveForensicCopyIfNeeded(of: organizationBackupURL, prefix: "organization.mirror.corrupt")
                 return OrganizationLoadResult(catalog: .empty, status: .quarantinedCorrupt)
             }
         }
@@ -689,12 +686,9 @@ public actor DocumentRepository {
                 status: .clean
             )
         } catch {
-            // Preserve the damaged file for forensics without ever silently overwriting it!
-            let stamp = Int(Date().timeIntervalSince1970)
-            let corruptCopy = rootURL.appendingPathComponent("organization.corrupt.\(stamp).json")
-            try? fm.moveItem(at: url, to: corruptCopy)
+            preserveForensicCopyIfNeeded(of: url, prefix: "organization.corrupt")
 
-            // Attempt recovery from last known-good mirror if present
+            // Attempt recovery from last known-good mirror if present and valid
             if fm.fileExists(atPath: organizationBackupURL.path),
                let backupData = try? Data(contentsOf: organizationBackupURL),
                let recovered = try? decoder.decode(OrganizationCatalog.self, from: backupData),
@@ -703,7 +697,18 @@ public actor DocumentRepository {
                 try? writeAtomic(backupData, to: url)
                 return OrganizationLoadResult(catalog: healed, status: .recoveredFromBackup)
             }
+            // Leave corrupt primary file in place so repeated backup attempts stay fail-closed until explicit save/recovery!
             return OrganizationLoadResult(catalog: .empty, status: .quarantinedCorrupt)
+        }
+    }
+
+    private func preserveForensicCopyIfNeeded(of damagedURL: URL, prefix: String) {
+        let existingForensic = (try? fm.contentsOfDirectory(atPath: rootURL.path))?
+            .contains { $0.hasPrefix("\(prefix).") } ?? false
+        if !existingForensic {
+            let stamp = Int(Date().timeIntervalSince1970)
+            let copyURL = rootURL.appendingPathComponent("\(prefix).\(stamp).json")
+            try? fm.copyItem(at: damagedURL, to: copyURL)
         }
     }
 
