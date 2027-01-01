@@ -449,9 +449,13 @@ public final class PaperkeepStore {
         }
 
         let safeName = Self.sanitizedFilename(doc.title)
-        let exportDir = FileManager.default.temporaryDirectory
+        var exportRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("PaperkeepExports", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: exportRoot, withIntermediateDirectories: true)
+        var rvals = URLResourceValues()
+        rvals.isExcludedFromBackup = true
+        try? exportRoot.setResourceValues(rvals)
+        let exportDir = exportRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let destURL = exportDir.appendingPathComponent("\(safeName).pdf")
 
         return try await SearchablePDFEngine.exportPDF(

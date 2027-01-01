@@ -1,0 +1,114 @@
+name: Paperkeep iOS CI (Core + Simulator + ARM64 + Zero-Telemetry Audit)
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-ci:
+    name: PaperkeepCore + iOS Simulator + ARM64 Hardware Build + Privacy Audit
+    runs-on: [self-hosted, macOS, ARM64, proofcam-mbp]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Toolchain Versions
+        run: |
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          xcodebuild -version
+          swift --version
+          xcodegen --version
+
+      - name: Run PaperkeepCore Swift Package Tests (Debug & Release)
+        working-directory: PaperkeepCore
+        run: |
+          swift test
+          swift test -c release
+
+      - name: Run Static Zero-Telemetry & Privacy Manifest Audit
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, plistlib, sys
+
+          root = pathlib.Path(".")
+          swift_files = sorted(list((root / "PaperkeepCore/Sources").rglob("*.swift")) + list((root / "PaperkeepApp").rglob("*.swift")))
+          forbidden = [
+              r"\bURLSession\b", r"\bNWConnection\b", r"\bCFNetwork\b", r"\bWKWebView\b",
+              r"\bSFSafariViewController\b", r"\bStoreKit\b", r"\bASIdentifierManager\b",
+              r"\bATTrackingManager\b", r"\bFirebase\b", r"\bAmplitude\b", r"\bMixpanel\b",
+              r"\bSentry\b", r"\b(?:print|NSLog)\s*\(",
+          ]
+          violations = []
+          for f in swift_files:
+              txt = f.read_text(encoding="utf-8")
+              for pat in forbidden:
+                  for m in re.finditer(pat, txt):
+                      violations.append(f"{f}: matched `{pat}` -> `{m.group(0)}`")
+          privacy = plistlib.load(open(root / "PaperkeepApp/PrivacyInfo.xcprivacy", "rb"))
+          assert privacy.get("NSPrivacyTracking") is False
+          assert privacy.get("NSPrivacyTrackingDomains") == []
+          assert privacy.get("NSPrivacyCollectedDataTypes") == []
+          if violations:
+              print("\n".join(violations))
+              sys.exit(1)
+          print(f"PASS: Audited {len(swift_files)} Swift files + PrivacyInfo.xcprivacy (zero network/telemetry/PII logs)")
+          PY
+
+      - name: Generate Xcode Project & Build Release ARM64 Hardware Binary
+        run: |
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          xcodegen generate
+          xcodebuild build \
+            -project Paperkeep.xcodeproj \
+            -scheme Paperkeep \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/PaperkeepDerivedData" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Verify Zero Third-Party / Network Framework Linkage & Bundled PrivacyInfo
+        run: |
+          APP="$RUNNER_TEMP/PaperkeepDerivedData/Build/Products/Release-iphoneos/Paperkeep.app"
+          test -f "$APP/PrivacyInfo.xcprivacy"
+          LINKS=$(otool -L "$APP/Paperkeep")
+          echo "$LINKS"
+          if echo "$LINKS" | grep -qE "(CFNetwork|Network\.framework|WebKit|StoreKit|AdSupport|AppTrackingTransparency)"; then
+            echo "::error::Forbidden network/ad/paywall framework linked!"
+            exit 1
+          fi
+
+      - name: Run PaperkeepApp iOS Simulator Tests
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          devices = json.load(sys.stdin)["devices"]
+          cands = []
+          for rt, group in devices.items():
+              if "iOS" not in rt: continue
+              ver = tuple(int(n) for n in re.findall(r"\d+", rt))
+              for d in group:
+                  if d["name"].startswith("iPhone") and d.get("isAvailable"):
+                      cands.append((ver, d["name"], d["udid"]))
+          cands.sort(reverse=True)
+          print(cands[0][2])
+          ')
+          xcrun simctl boot "$UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcodebuild test \
+            -project Paperkeep.xcodeproj \
+            -scheme Paperkeep \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -parallel-testing-enabled NO \
+            -derivedDataPath "$RUNNER_TEMP/PaperkeepDerivedData" \
+            CODE_SIGNING_ALLOWED=NO

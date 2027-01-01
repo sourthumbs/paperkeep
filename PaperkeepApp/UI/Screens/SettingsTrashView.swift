@@ -20,7 +20,7 @@ public struct SettingsTrashView: View {
                         Label("100% Free & Private Forever", systemImage: "checkmark.shield.fill")
                             .font(.headline.weight(.bold))
                             .foregroundStyle(PaperkeepTheme.forestPrimary)
-                        Text("Paperkeep has zero subscriptions, zero ads, zero watermarks, zero accounts, and zero internet tracking. Every scan and text lookup stays strictly on this device.")
+                        Text("Paperkeep has zero subscriptions, zero ads, zero watermarks, zero accounts, and zero analytics or network tracking. All scanning and text recognition run 100% on this device (and participate only in your own iOS device backup if you enable backups in iOS Settings).")
                             .font(.callout)
                             .foregroundStyle(PaperkeepTheme.inkSecondary)
                             .fixedSize(horizontal: false, vertical: true)

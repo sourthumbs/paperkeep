@@ -103,25 +103,40 @@ public struct SignaturePadSheet: View {
                 }
                 .padding(.horizontal, 20)
 
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Button {
+                        if !strokes.isEmpty {
+                            strokes.removeLast()
+                        }
+                    } label: {
+                        Label("Undo Stroke", systemImage: "arrow.uturn.backward")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(strokes.isEmpty ? PaperkeepTheme.inkSecondary.opacity(0.4) : PaperkeepTheme.inkPrimary)
+                            .frame(maxWidth: .infinity, minHeight: 54)
+                            .background(RoundedRectangle(cornerRadius: 16).fill(PaperkeepTheme.surface))
+                            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(PaperkeepTheme.hairline, lineWidth: 1))
+                    }
+                    .disabled(strokes.isEmpty)
+
                     Button {
                         strokes.removeAll()
                         activeStroke.removeAll()
                     } label: {
                         Text("Clear")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(PaperkeepTheme.inkPrimary)
-                            .frame(maxWidth: .infinity, minHeight: 54)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(strokes.isEmpty ? PaperkeepTheme.inkSecondary.opacity(0.4) : PaperkeepTheme.inkPrimary)
+                            .frame(width: 82, minHeight: 54)
                             .background(RoundedRectangle(cornerRadius: 16).fill(PaperkeepTheme.surface))
                             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(PaperkeepTheme.hairline, lineWidth: 1))
                     }
+                    .disabled(strokes.isEmpty)
 
                     Button {
                         let normalized = normalizedStrokes()
                         guard !normalized.isEmpty else { return }
                         onPlaceSignature(normalized, inkHex)
                     } label: {
-                        Text("Place on Page")
+                        Text("Place")
                             .font(.headline.weight(.bold))
                             .foregroundStyle(PaperkeepTheme.forestOnPrimary)
                             .frame(maxWidth: .infinity, minHeight: 54)

@@ -45,12 +45,23 @@ public struct CropEditorSheet: View {
                 }
                 .padding(.horizontal, 24)
 
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Button {
+                        quad = initialQuad
+                    } label: {
+                        Text("Reset")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PaperkeepTheme.inkPrimary)
+                            .frame(width: 84, minHeight: 54)
+                            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(PaperkeepTheme.surface))
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(PaperkeepTheme.hairline, lineWidth: 1))
+                    }
+
                     Button {
                         quad = .fullFrame
                     } label: {
-                        Text("Full Page")
-                            .font(.headline.weight(.semibold))
+                        Text("Full Photo")
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(PaperkeepTheme.inkPrimary)
                             .frame(maxWidth: .infinity, minHeight: 54)
                             .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(PaperkeepTheme.surface))
@@ -125,6 +136,10 @@ public struct CropEditorSheet: View {
 
     private func cornerHandle(position: CGPoint, label: String, onDrag: @escaping (CGPoint) -> Void) -> some View {
         ZStack {
+            Circle()
+                .fill(Color.clear)
+                .frame(width: 68, height: 68)
+                .contentShape(Circle())
             Circle()
                 .fill(PaperkeepTheme.warmGold.opacity(0.28))
                 .frame(width: 52, height: 52)

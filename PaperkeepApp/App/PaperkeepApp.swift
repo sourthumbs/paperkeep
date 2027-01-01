@@ -6,6 +6,7 @@ import UIKit
 struct PaperkeepApp: App {
     @State private var store: PaperkeepStore?
     @State private var initError: String?
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         do {
@@ -17,22 +18,46 @@ struct PaperkeepApp: App {
 
     var body: some Scene {
         WindowGroup {
-            if let store {
-                HomeLibraryView(store: store)
-                    .task {
-                        await store.bootstrap()
-                        #if DEBUG
-                        if ProcessInfo.processInfo.arguments.contains("--seed-demo") && store.documents.isEmpty {
-                            await Self.seedDemoScans(in: store)
+            ZStack {
+                if let store {
+                    HomeLibraryView(store: store)
+                        .task {
+                            await store.bootstrap()
+                            #if DEBUG
+                            if ProcessInfo.processInfo.arguments.contains("--seed-demo") && store.documents.isEmpty {
+                                await Self.seedDemoScans(in: store)
+                            }
+                            #endif
                         }
-                        #endif
+                } else {
+                    ContentUnavailableView(
+                        "Unable to Open Paperkeep",
+                        systemImage: "exclamationmark.triangle",
+                        description: Text(initError ?? "Storage could not be initialized.")
+                    )
+                }
+
+                // M4 Privacy Cover: obscure sensitive documents/cards in the iOS App Switcher snapshot
+                if scenePhase != .active {
+                    ZStack {
+                        PaperkeepTheme.canvas.ignoresSafeArea()
+                        VStack(spacing: 14) {
+                            Image(systemName: "lock.doc.fill")
+                                .font(.system(size: 48))
+                                .foregroundStyle(PaperkeepTheme.forestPrimary)
+                            Text("Paperkeep")
+                                .font(.title.weight(.bold))
+                                .foregroundStyle(PaperkeepTheme.inkPrimary)
+                            Text("Your documents are hidden while in the background.")
+                                .font(.callout)
+                                .foregroundStyle(PaperkeepTheme.inkSecondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 36)
+                        }
                     }
-            } else {
-                ContentUnavailableView(
-                    "Unable to Open Paperkeep",
-                    systemImage: "exclamationmark.triangle",
-                    description: Text(initError ?? "Storage could not be initialized.")
-                )
+                    .transition(.opacity)
+                    .zIndex(999)
+                }
             }
         }
     }
