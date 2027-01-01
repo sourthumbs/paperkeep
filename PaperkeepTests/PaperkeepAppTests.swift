@@ -679,4 +679,65 @@ final class PaperkeepAppTests: XCTestCase {
             .appendingPathComponent("PaperkeepIncomingBackups", isDirectory: true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: incomingRoot.path))
     }
+
+    @MainActor
+    func testPreWorkerSuspensionBlocksResetImmediatelyBeforeWorkerLaunch() async throws {
+        let (storeA, tmpDirA) = try makeTempStore()
+        let (storeB, tmpDirB) = try makeTempStore()
+        defer {
+            try? FileManager.default.removeItem(at: tmpDirA)
+            try? FileManager.default.removeItem(at: tmpDirB)
+        }
+        await storeA.bootstrap()
+        await storeB.bootstrap()
+
+        let docA = try await storeA.createDocument(title: "Pre-Worker Window Scan")
+        _ = try await storeA.appendCapturedPage(to: docA.id, jpegData: renderTestReceiptJPEG(), autoDetectStillQuad: false)
+        let backup = try await storeA.createBackupArchive(password: nil)
+
+        // Suspend immediately after generation fetch BEFORE detached worker creation!
+        storeB.debugPostGenerationFetchDelayNanoseconds = 400_000_000
+        let acquireTask = Task { @MainActor in
+            try await storeB.acquireLocalCopyOfIncomingBackup(from: backup.fileURL)
+        }
+
+        // Wait one yield so acquireLocalCopyOfIncomingBackup enters its pre-worker suspension
+        await Task.yield()
+        XCTAssertTrue(storeB.isAcquiringIncomingBackup, "M9.4 P0.4: Acquisition MUST be registered synchronously before the first await!")
+
+        // Reset MUST be blocked during the pre-worker generation-fetch window!
+        do {
+            try await storeB.resetAllLocalData()
+            XCTFail("M9.4 P0.4: Reset must NOT bypass synchronous pre-await operation registration!")
+        } catch let err as RepositoryError {
+            if case .blockedByActiveOperation = err { /* expected */ } else { XCTFail("Unexpected error: \(err)") }
+        }
+
+        acquireTask.cancel()
+        _ = try? await acquireTask.value
+        storeB.debugPostGenerationFetchDelayNanoseconds = 0
+        XCTAssertFalse(storeB.isAcquiringIncomingBackup)
+
+        // Same check for `stageBackupRestore` during its pre-worker window!
+        let localCopy = try await storeB.acquireLocalCopyOfIncomingBackup(from: backup.fileURL)
+        storeB.debugPostGenerationFetchDelayNanoseconds = 400_000_000
+        let stageTask = Task { @MainActor in
+            try await storeB.stageBackupRestore(from: localCopy, password: nil)
+        }
+        await Task.yield()
+        XCTAssertTrue(storeB.isStagingRestore, "M9.4 P0.4: Restore staging MUST be registered synchronously before the first await!")
+
+        do {
+            try await storeB.resetAllLocalData()
+            XCTFail("M9.4 P0.4: Reset must NOT bypass synchronous pre-await staging registration!")
+        } catch let err as RepositoryError {
+            if case .blockedByActiveOperation = err { /* expected */ } else { XCTFail("Unexpected error: \(err)") }
+        }
+
+        stageTask.cancel()
+        _ = try? await stageTask.value
+        storeB.debugPostGenerationFetchDelayNanoseconds = 0
+        XCTAssertFalse(storeB.isStagingRestore)
+        try await storeB.resetAllLocalData()
+    }
 }

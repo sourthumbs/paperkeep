@@ -86,13 +86,14 @@ public final class PaperkeepStore {
     private var activeProcessingLoopID: UUID?
     private var delayedIncomingURLTask: Task<Void, Never>?
     private var activeImportSessionIDs: Set<UUID> = []
-    private var activeIncomingAcquisitionTasks: [UUID: Task<URL, Error>] = [:]
-    private var activeRestoreStagingTasks: [UUID: Task<RestorePlan, Error>] = [:]
+    private var activeIncomingAcquisitionIDs: Set<UUID> = []
+    private var activeRestoreStagingIDs: Set<UUID> = []
     private var isProcessingLoopActive = false
 
-    // Deterministic internal hooks used strictly by M9.3 unit tests (`@testable import`).
+    // Deterministic internal hooks used strictly by M9.3/M9.4 unit tests (`@testable import`).
     internal var debugIncomingAcquireDelayNanoseconds: UInt64 = 0
     internal var debugRestoreStageDelayNanoseconds: UInt64 = 0
+    internal var debugPostGenerationFetchDelayNanoseconds: UInt64 = 0
 
     private static let autoCaptureKey = "paperkeep.pref.autoCapture"
     private static let voiceGuidanceKey = "paperkeep.pref.voiceGuidance"
@@ -1107,10 +1108,10 @@ public final class PaperkeepStore {
         if isCommittingRestore {
             return "Paperkeep is finishing a backup restore. Please wait until it finishes before deleting your data."
         }
-        if isAcquiringIncomingBackup || !activeIncomingAcquisitionTasks.isEmpty {
+        if isAcquiringIncomingBackup || !activeIncomingAcquisitionIDs.isEmpty {
             return "Paperkeep is reading an incoming backup file. Please wait until it finishes before deleting your data."
         }
-        if isStagingRestore || !activeRestoreStagingTasks.isEmpty {
+        if isStagingRestore || !activeRestoreStagingIDs.isEmpty {
             return "Paperkeep is verifying a backup file. Please wait until it finishes before deleting your data."
         }
         if isCreatingBackup {
@@ -1334,10 +1335,26 @@ public final class PaperkeepStore {
         guard !isResettingAllData else {
             throw RepositoryError.blockedByActiveOperation("Paperkeep is resetting local data. Please wait a moment.")
         }
-        let originatingGeneration = await repository.libraryGeneration
-        let delayNS = debugIncomingAcquireDelayNanoseconds
+        // M9.4 P0.4: Register operation synchronously BEFORE the first `await` to eliminate MainActor reentrancy!
         let opID = UUID()
+        let startResetEpoch = uiResetGeneration
+        activeIncomingAcquisitionIDs.insert(opID)
+        isAcquiringIncomingBackup = true
+        defer {
+            activeIncomingAcquisitionIDs.remove(opID)
+            isAcquiringIncomingBackup = !activeIncomingAcquisitionIDs.isEmpty
+        }
 
+        let originatingGeneration = await repository.libraryGeneration
+        if debugPostGenerationFetchDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: debugPostGenerationFetchDelayNanoseconds)
+        }
+        guard !Task.isCancelled else { throw CancellationError() }
+        guard !isResettingAllData, uiResetGeneration == startResetEpoch else {
+            throw RepositoryError.staleLibraryGeneration
+        }
+
+        let delayNS = debugIncomingAcquireDelayNanoseconds
         let task = Task.detached(priority: .userInitiated) { () throws -> URL in
             try Task.checkCancellation()
             if delayNS > 0 {
@@ -1388,13 +1405,6 @@ public final class PaperkeepStore {
             return localCopy
         }
 
-        activeIncomingAcquisitionTasks[opID] = task
-        isAcquiringIncomingBackup = true
-        defer {
-            activeIncomingAcquisitionTasks.removeValue(forKey: opID)
-            isAcquiringIncomingBackup = !activeIncomingAcquisitionTasks.isEmpty
-        }
-
         let localCopy = try await withTaskCancellationHandler {
             try await task.value
         } onCancel: {
@@ -1402,7 +1412,7 @@ public final class PaperkeepStore {
         }
 
         let currentGen = await repository.libraryGeneration
-        if Task.isCancelled || isResettingAllData || currentGen != originatingGeneration {
+        if Task.isCancelled || isResettingAllData || uiResetGeneration != startResetEpoch || currentGen != originatingGeneration {
             try? FileManager.default.removeItem(at: localCopy)
             throw Task.isCancelled ? CancellationError() : RepositoryError.staleLibraryGeneration
         }
@@ -1413,8 +1423,8 @@ public final class PaperkeepStore {
         try VaultBackupEngine.inspectBackup(at: localURL)
     }
 
-    /// Store-tracked, generation-bound, cancellation-safe restore staging (M9.3 P0.4).
-    /// Blocks reset while active and automatically scrubs any staged payload if cancelled, dismissed, or invalidated by reset!
+    /// Store-tracked, generation-bound, cancellation-safe restore staging (M9.3 + M9.4 P0.4).
+    /// Registers synchronously BEFORE the first `await` so reset cannot race in during generation fetch!
     public func stageBackupRestore(
         from localURL: URL,
         password: String?,
@@ -1423,11 +1433,27 @@ public final class PaperkeepStore {
         guard !isResettingAllData else {
             throw RepositoryError.blockedByActiveOperation("Paperkeep is resetting local data. Please wait a moment.")
         }
+        // M9.4 P0.4: Register operation synchronously BEFORE the first `await` to eliminate MainActor reentrancy!
+        let opID = UUID()
+        let startResetEpoch = uiResetGeneration
+        activeRestoreStagingIDs.insert(opID)
+        isStagingRestore = true
+        defer {
+            activeRestoreStagingIDs.remove(opID)
+            isStagingRestore = !activeRestoreStagingIDs.isEmpty
+        }
+
         let originatingGeneration = await repository.libraryGeneration
+        if debugPostGenerationFetchDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: debugPostGenerationFetchDelayNanoseconds)
+        }
+        guard !Task.isCancelled else { throw CancellationError() }
+        guard !isResettingAllData, uiResetGeneration == startResetEpoch else {
+            throw RepositoryError.staleLibraryGeneration
+        }
+
         let delayNS = debugRestoreStageDelayNanoseconds
         let repo = repository
-        let opID = UUID()
-
         let task = Task.detached(priority: .userInitiated) { () throws -> RestorePlan in
             try Task.checkCancellation()
             let plan = try await VaultBackupEngine.stageAndPlanRestore(
@@ -1451,13 +1477,6 @@ public final class PaperkeepStore {
             return plan
         }
 
-        activeRestoreStagingTasks[opID] = task
-        isStagingRestore = true
-        defer {
-            activeRestoreStagingTasks.removeValue(forKey: opID)
-            isStagingRestore = !activeRestoreStagingTasks.isEmpty
-        }
-
         let plan = try await withTaskCancellationHandler {
             try await task.value
         } onCancel: {
@@ -1465,7 +1484,7 @@ public final class PaperkeepStore {
         }
 
         let currentGen = await repository.libraryGeneration
-        if Task.isCancelled || isResettingAllData || currentGen != originatingGeneration {
+        if Task.isCancelled || isResettingAllData || uiResetGeneration != startResetEpoch || currentGen != originatingGeneration {
             VaultBackupEngine.cancelRestorePlan(plan)
             throw Task.isCancelled ? CancellationError() : RepositoryError.staleLibraryGeneration
         }
@@ -1659,14 +1678,19 @@ public final class PaperkeepStore {
                 LocalOCREngine.detectDocumentQuad(imageURL: origURL)
             }.value
             guard !Task.isCancelled, await repository.libraryGeneration == originatingGeneration else { return }
-            if let stillQuad,
-               let applied = try? await repository.applyAutoCropIfCurrent(
-                docID: docID,
-                pageID: pageID,
-                expectedRevision: initialRev,
-                expectedGeneration: originatingGeneration,
-                cropQuad: stillQuad
-               ) {
+            if let stillQuad {
+                guard let applied = try? await repository.applyAutoCropIfCurrent(
+                    docID: docID,
+                    pageID: pageID,
+                    expectedRevision: initialRev,
+                    expectedGeneration: originatingGeneration,
+                    cropQuad: stillQuad
+                ) else {
+                    return
+                }
+                // M9.4 P1: If the page changed revision (e.g. retaken or manually cropped) while auto-crop ran,
+                // abort this stale processing job rather than mixing an older `origURL` with a newer revision!
+                guard applied.applied else { return }
                 doc = applied.document
                 page = applied.page
             }
