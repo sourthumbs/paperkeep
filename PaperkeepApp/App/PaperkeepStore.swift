@@ -72,6 +72,11 @@ public final class PaperkeepStore {
         Self.cleanupStaleTempExports()
         do {
             let report = try await repository.recoverInterruptedWrites()
+            // Clean up any abandoned 0-page empty drafts left behind if app was killed mid-camera
+            let allActive = try await repository.listDocuments(includeTrashed: false)
+            for doc in allActive where doc.pages.isEmpty {
+                try? await repository.permanentlyDeleteDocument(id: doc.id)
+            }
             try await reloadLists()
             isLoaded = true
             if report.salvagedPageCount > 0 {

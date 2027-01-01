@@ -1,5 +1,6 @@
 import PaperkeepCore
 import SwiftUI
+import UIKit
 
 @main
 struct PaperkeepApp: App {
@@ -17,9 +18,14 @@ struct PaperkeepApp: App {
     var body: some Scene {
         WindowGroup {
             if let store {
-                PaperkeepRootPlaceholderView(store: store)
+                HomeLibraryView(store: store)
                     .task {
                         await store.bootstrap()
+                        #if DEBUG
+                        if ProcessInfo.processInfo.arguments.contains("--seed-demo") && store.documents.isEmpty {
+                            await Self.seedDemoScans(in: store)
+                        }
+                        #endif
                     }
             } else {
                 ContentUnavailableView(
@@ -30,21 +36,46 @@ struct PaperkeepApp: App {
             }
         }
     }
-}
 
-/// Temporary Milestone 2 root view (replaced in Milestone 3 with the full elderly-first 3-screen experience).
-struct PaperkeepRootPlaceholderView: View {
-    let store: PaperkeepStore
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 24) {
-                Text("Paperkeep")
-                    .font(.largeTitle.bold())
-                Text("Recent scans: \(store.documents.count)")
-                    .font(.title3)
+    #if DEBUG
+    @MainActor
+    private static func seedDemoScans(in store: PaperkeepStore) async {
+        func makePage(title: String, lines: [String]) -> Data? {
+            let size = CGSize(width: 1200, height: 1550)
+            let renderer = UIGraphicsImageRenderer(size: size)
+            let img = renderer.image { ctx in
+                UIColor(red: 0.99, green: 0.985, blue: 0.97, alpha: 1).setFill()
+                ctx.fill(CGRect(origin: .zero, size: size))
+                let headAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 52, weight: .bold),
+                    .foregroundColor: UIColor(white: 0.08, alpha: 1),
+                ]
+                let bodyAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 34, weight: .regular),
+                    .foregroundColor: UIColor(white: 0.20, alpha: 1),
+                ]
+                NSString(string: title).draw(at: CGPoint(x: 90, y: 110), withAttributes: headAttrs)
+                for (i, line) in lines.enumerated() {
+                    NSString(string: line).draw(at: CGPoint(x: 90, y: 230 + i * 72), withAttributes: bodyAttrs)
+                }
             }
-            .padding()
+            return img.jpegData(compressionQuality: 0.88)
+        }
+
+        if let doc = try? await store.createDocument(title: "Community Pharmacy Receipt", kind: .receipt),
+           let data = makePage(title: "COMMUNITY PHARMACY", lines: ["01/01/2027", "Prescription Refill   $14.50", "Vitamin D3 2000 IU    $12.25", "TOTAL $26.75"]) {
+            _ = try? await store.appendCapturedPage(to: doc.id, jpegData: data, autoDetectStillQuad: false)
+        }
+        if let card = try? await store.createDocument(title: "Medicare Insurance Card", kind: .cardDualSided),
+           let front = makePage(title: "MEDICARE HEALTH INSURANCE", lines: ["Sample Member Card (Front)", "Part A (Hospital) · Part B (Medical)"]),
+           let back = makePage(title: "MEMBER SERVICES (BACK)", lines: ["1-800-555-0199", "Present front & back at appointments"]) {
+            _ = try? await store.appendCapturedPage(to: card.id, jpegData: front, autoDetectStillQuad: false, looksLikeCard: true)
+            _ = try? await store.appendCapturedPage(to: card.id, jpegData: back, autoDetectStillQuad: false, isCardBackSide: true)
+        }
+        if let letter = try? await store.createDocument(title: "Dr. Morales Visit Summary", kind: .document),
+           let p1 = makePage(title: "Boerne Family Clinic", lines: ["Annual Wellness Visit Summary", "Blood Pressure: 118/74", "Follow-up in 6 months"]) {
+            _ = try? await store.appendCapturedPage(to: letter.id, jpegData: p1, autoDetectStillQuad: false)
         }
     }
+    #endif
 }
