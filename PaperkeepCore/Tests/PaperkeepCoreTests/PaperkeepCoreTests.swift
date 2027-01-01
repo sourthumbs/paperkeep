@@ -98,14 +98,14 @@ final class PaperkeepCoreTests: XCTestCase {
         XCTAssertEqual(bl.x, 1, accuracy: 0.001); XCTAssertEqual(bl.y, 1, accuracy: 0.001)
 
         // 2. Wildly skewed unequal kite/trapezoid (like a bad monitor/book segmentation) MUST BE REJECTED!
-        let skewedKite = NormalizedQuad(
-            topLeft: NormalizedPoint(x: 0.10, y: 0.88),
-            topRight: NormalizedPoint(x: 0.72, y: 0.92),
-            bottomRight: NormalizedPoint(x: 0.95, y: 0.25),
-            bottomLeft: NormalizedPoint(x: 0.28, y: 0.12)
+        let skewedTrapezoid = NormalizedQuad(
+            topLeft: NormalizedPoint(x: 0.12, y: 0.88),
+            topRight: NormalizedPoint(x: 0.56, y: 0.90),
+            bottomRight: NormalizedPoint(x: 0.94, y: 0.24),
+            bottomLeft: NormalizedPoint(x: 0.14, y: 0.12)
         )
         XCTAssertNil(
-            CoordinateMath.validateAndRegularizeQuad(skewedKite, imageAspect: 0.75),
+            CoordinateMath.validateAndRegularizeQuad(skewedTrapezoid, imageAspect: 0.75),
             "Skewed unequal polygon must be rejected so it never cuts off part of a screen or book!"
         )
 

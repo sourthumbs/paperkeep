@@ -187,8 +187,8 @@ public enum CoordinateMath {
         _ raw: NormalizedQuad,
         imageAspect: Double = 0.75,
         minArea: Double = 0.14,
-        maxCornerAngleDeviationDegrees: Double = 22.0,
-        maxOppositeSideRatio: Double = 1.30,
+        maxCornerAngleDeviationDegrees: Double = 16.0,
+        maxOppositeSideRatio: Double = 1.22,
         outwardPadding: Double = 0.015
     ) -> NormalizedQuad? {
         let ordered = canonicalOrder(raw)
