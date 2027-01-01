@@ -151,11 +151,21 @@ public enum LocalOCREngine {
         let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
         let w = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
         let h = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
-        let orientation = (props?[kCGImagePropertyOrientation] as? Int) ?? 1
+        let tiffDict = props?[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let orientation = (props?[kCGImagePropertyOrientation] as? Int)
+            ?? (tiffDict?[kCGImagePropertyTIFFOrientation] as? Int)
+            ?? 1
+        let colorModel = (props?[kCGImagePropertyColorModel] as? String) ?? ""
+        let hasAlpha = (props?[kCGImagePropertyHasAlpha] as? Bool) ?? false
         let uti = CGImageSourceGetType(src) as String?
 
-        // Fast zero-decode passthrough when already upright JPEG within maxLongEdge!
-        if uti == "public.jpeg", orientation == 1, max(w, h) > 0, max(w, h) <= maxLongEdge,
+        // Strict passthrough eligibility (P1.1): upright (EXIF 1), RGB (no CMYK), opaque JPEG within maxLongEdge.
+        if uti == "public.jpeg",
+           orientation == 1,
+           colorModel == (kCGImagePropertyColorModelRGB as String),
+           !hasAlpha,
+           max(w, h) > 0,
+           max(w, h) <= maxLongEdge,
            let provider = CGDataProvider(url: url as CFURL),
            let direct = CGImage(
                jpegDataProviderSource: provider,
@@ -166,8 +176,23 @@ public enum LocalOCREngine {
             return direct
         }
 
-        // Otherwise downsample cleanly once, compress to compact JPEG bytes, and wrap in CGDataProvider.
-        guard let cg = loadBoundedUprightCGImage(url: url, maxLongEdge: maxLongEdge) else { return nil }
+        // Otherwise normalize orientation, convert CMYK/HEIC to sRGB, and composite transparent PNGs on solid white!
+        guard let decoded = loadBoundedUprightCGImage(url: url, maxLongEdge: maxLongEdge) else { return nil }
+        let nw = decoded.width
+        let nh = decoded.height
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let cg: CGImage
+        if let ctx = CGContext(
+            data: nil, width: nw, height: nh, bitsPerComponent: 8, bytesPerRow: 0,
+            space: srgb, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) {
+            ctx.setFillColor(CGColor(colorSpace: srgb, components: [1, 1, 1, 1])!)
+            ctx.fill(CGRect(x: 0, y: 0, width: nw, height: nh))
+            ctx.draw(decoded, in: CGRect(x: 0, y: 0, width: nw, height: nh))
+            cg = ctx.makeImage() ?? decoded
+        } else {
+            cg = decoded
+        }
         let jpegData = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(jpegData, "public.jpeg" as CFString, 1, nil) else {
             return cg

@@ -56,8 +56,16 @@ public enum DocumentMutationEngine {
     public static func removePage(in doc: inout ScanDocument, pageID: UUID, now: Date = Date()) -> ScannedPage? {
         guard let idx = doc.pages.firstIndex(where: { $0.id == pageID }) else { return nil }
         let removed = doc.pages.remove(at: idx)
+        doc.deletedPageIDs.insert(pageID)
         doc.updatedAt = now
         return removed
+    }
+
+    public static func restoreRemovedPage(_ page: ScannedPage, into doc: inout ScanDocument, at index: Int? = nil, now: Date = Date()) {
+        doc.deletedPageIDs.remove(page.id)
+        let target = min(max(0, index ?? doc.pages.count), doc.pages.count)
+        doc.pages.insert(page, at: target)
+        doc.updatedAt = now
     }
 
     /// Smart auto-naming & content extraction from recognized OCR text (receipts, business cards, letters).

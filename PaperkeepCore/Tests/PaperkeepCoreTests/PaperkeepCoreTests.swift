@@ -175,7 +175,7 @@ final class PaperkeepCoreTests: XCTestCase {
 
         let origURL = repo.originalFileURL(docID: doc.id, page: page)
         let ocr = try LocalOCREngine.recognizeText(imageURL: origURL, processingRevision: page.edits.processingRevision)
-        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: page.id, record: ocr)
+        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: page.id, record: ocr).document
 
         let outPDF = tmpDir.appendingPathComponent("four_corners.pdf")
         let res = try await SearchablePDFEngine.exportPDF(document: doc, repository: repo, destinationURL: outPDF)
@@ -221,10 +221,10 @@ final class PaperkeepCoreTests: XCTestCase {
         let (d1, page) = try await repo.appendCapturedPage(to: doc.id, originalData: jpeg)
         doc = d1
         let ocr = try LocalOCREngine.recognizeText(imageURL: repo.originalFileURL(docID: doc.id, page: page), processingRevision: page.edits.processingRevision)
-        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: page.id, record: ocr)
+        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: page.id, record: ocr).document
         XCTAssertTrue(doc.pages[0].hasFreshOCR)
 
-        // User crops away bottom half -> MUST immediately invalidate stale OCR!
+        // User crops away bottom half -> MUST immediately invalidate stale OCR AND physically remove cropped pixels!
         let topHalfCrop = NormalizedQuad(
             topLeft: NormalizedPoint(x: 0, y: 1),
             topRight: NormalizedPoint(x: 1, y: 1),
@@ -235,12 +235,36 @@ final class PaperkeepCoreTests: XCTestCase {
         XCTAssertFalse(doc.pages[0].hasFreshOCR)
         try await repo.saveManifest(doc)
 
-        // Exporting before re-OCR must SKIP stale OCR so "999888" NEVER leaks into PDF text!
+        // P0.1: Stale in-flight OCR completing AFTER crop MUST be discarded!
+        let staleResult = try await repo.saveOCRRecord(docID: doc.id, pageID: page.id, record: ocr)
+        XCTAssertFalse(staleResult.committed, "Stale OCR from revision 1 MUST be rejected after crop bumped revision to 2!")
+
+        // P0.3: Physically render the cropped region -> discarded pixels ("999888") MUST NOT survive even if re-OCR'd!
+        let processed = try ImageProcessingEngine.processPage(
+            originalURL: repo.originalFileURL(docID: doc.id, page: doc.pages[0]),
+            edits: doc.pages[0].edits
+        )
+        doc = try await repo.saveProcessedAssets(
+            docID: doc.id,
+            pageID: page.id,
+            expectedRevision: doc.pages[0].edits.processingRevision,
+            processedData: processed.jpegData,
+            thumbnailData: processed.thumbnailData,
+            pixelWidth: processed.pixelWidth,
+            pixelHeight: processed.pixelHeight
+        ).document
+        let procURL = repo.processedFileURL(docID: doc.id, page: doc.pages[0])!
+        let postCropOCR = try LocalOCREngine.recognizeText(imageURL: procURL, processingRevision: doc.pages[0].edits.processingRevision)
+        XCTAssertFalse(postCropOCR.fullText.contains("999888"), "CRITICAL P0.3 LEAK: cropped-out pixels still visible in processed asset!")
+        XCTAssertTrue(postCropOCR.fullText.uppercased().contains("PUBLIC"), "Kept top half must remain legible!")
+        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: page.id, record: postCropOCR).document
+
         let outPDF = tmpDir.appendingPathComponent("after_crop.pdf")
         let res = try await SearchablePDFEngine.exportPDF(document: doc, repository: repo, destinationURL: outPDF)
-        XCTAssertEqual(res.skippedStaleOCRPages, 1)
+        XCTAssertEqual(res.includedSearchableTextPages, 1)
         let pdfText = PDFDocument(url: outPDF)?.string ?? ""
-        XCTAssertFalse(pdfText.contains("999888"), "CRITICAL PRIVACY LEAK: stale OCR leaked after crop!")
+        XCTAssertFalse(pdfText.contains("999888"), "CRITICAL PRIVACY LEAK: cropped-out secret leaked into PDF text!")
+        XCTAssertTrue(pdfText.uppercased().contains("PUBLIC"))
     }
 
     // MARK: - 5. M1 Red Team: Crash Recovery, Orphan Salvage & 30-Day Trash Archive
@@ -297,7 +321,7 @@ final class PaperkeepCoreTests: XCTestCase {
         let (d1, page) = try await repo.appendCapturedPage(to: doc.id, originalData: jpeg)
         doc = d1
         let ocr = try LocalOCREngine.recognizeText(imageURL: repo.originalFileURL(docID: doc.id, page: page), processingRevision: page.edits.processingRevision)
-        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: page.id, record: ocr)
+        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: page.id, record: ocr).document
 
         let outPDF = tmpDir.appendingPathComponent("locked.pdf")
         let res = try await SearchablePDFEngine.exportPDF(
@@ -338,8 +362,8 @@ final class PaperkeepCoreTests: XCTestCase {
 
         let ocr1 = try LocalOCREngine.recognizeText(imageURL: repo.originalFileURL(docID: doc.id, page: p1), processingRevision: p1.edits.processingRevision)
         let ocr2 = try LocalOCREngine.recognizeText(imageURL: repo.originalFileURL(docID: doc.id, page: p2), processingRevision: p2.edits.processingRevision)
-        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: p1.id, record: ocr1)
-        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: p2.id, record: ocr2)
+        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: p1.id, record: ocr1).document
+        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: p2.id, record: ocr2).document
 
         // Add handwritten signature placement
         let sig = SignaturePlacement(
@@ -407,29 +431,47 @@ final class PaperkeepCoreTests: XCTestCase {
             doc = d
             var pageOCR = sampleOCR
             pageOCR.lines[0].text = "CONTRACT CLAUSE PAGE \(i)"
-            doc = try await repo.saveOCRRecord(docID: doc.id, pageID: p.id, record: pageOCR)
+            doc = try await repo.saveOCRRecord(docID: doc.id, pageID: p.id, record: pageOCR).document
         }
 
-        let rssBefore = currentResidentMemoryMiB()
+        final class PeakTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var peak: Double
+            init(_ initial: Double) { self.peak = initial }
+            func record(_ v: Double) {
+                lock.lock(); defer { lock.unlock() }
+                if v > peak { peak = v }
+            }
+            var value: Double {
+                lock.lock(); defer { lock.unlock() }
+                return peak
+            }
+        }
+
+        let fpBefore = currentPhysicalFootprintMiB()
+        let tracker = PeakTracker(fpBefore)
         let outPDF = tmpDir.appendingPathComponent("contract_100p.pdf")
         let t0 = Date()
         let res = try await SearchablePDFEngine.exportPDF(
             document: doc,
             repository: repo,
             destinationURL: outPDF,
-            options: PDFExportOptions(maxLongEdgePixels: 2200)
+            options: PDFExportOptions(maxLongEdgePixels: 2200),
+            onProgress: { _, _ in
+                tracker.record(Self.samplePhysicalFootprintMiB())
+            }
         )
         let elapsed = Date().timeIntervalSince(t0)
-        let rssAfter = currentResidentMemoryMiB()
-        let deltaMiB = rssAfter - rssBefore
+        let fpAfter = currentPhysicalFootprintMiB()
+        let fpPeak = tracker.value
+        let peakDeltaMiB = max(0, fpPeak - fpBefore)
 
-        print(String(format: "[M1 BENCHMARK] 100-page searchable PDF: %.2fs | %.2f MiB file | RSS before=%.1f MiB after=%.1f MiB delta=%.1f MiB",
-                     elapsed, Double(res.fileSizeBytes) / (1024.0 * 1024.0), rssBefore, rssAfter, deltaMiB))
+        print(String(format: "[M1.1 BENCHMARK] 100-page searchable PDF: %.2fs | %.2f MiB file | phys_footprint before=%.1f peak=%.1f after=%.1f MiB (peak_delta=%.1f MiB)",
+                     elapsed, Double(res.fileSizeBytes) / (1024.0 * 1024.0), fpBefore, fpPeak, fpAfter, peakDeltaMiB))
 
         XCTAssertEqual(res.pageCount, 100)
         XCTAssertEqual(res.includedSearchableTextPages, 100)
-        // Bounded working memory: 100 pages of 1600x2200 uncompressed would be ~1,400 MiB! Streaming must stay dramatically lower!
-        XCTAssertLessThan(deltaMiB, 220.0, "100-page streaming PDF accumulated too much RAM (delta \(deltaMiB) MiB)")
+        XCTAssertLessThan(peakDeltaMiB, 160.0, "100-page streaming PDF peak phys_footprint delta too high (\(peakDeltaMiB) MiB)")
 
         guard let reopened = PDFDocument(url: outPDF) else { return XCTFail("Failed to reopen 100-page PDF") }
         XCTAssertEqual(reopened.pageCount, 100)
@@ -437,15 +479,237 @@ final class PaperkeepCoreTests: XCTestCase {
         XCTAssertTrue((reopened.page(at: 99)?.string ?? "").contains("PAGE 100"))
     }
 
-    private func currentResidentMemoryMiB() -> Double {
-        var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
+    // MARK: - 9. M1.1 Red Team: Export Lease Concurrency (Retake & Delete Mid-Export) + Deletion Tombstone + Transparent PNG + Multilingual
+
+    func testRedTeamExportLeaseProtectsAgainstConcurrentRetakeAndDelete() async throws {
+        let (repo, tmpDir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let oldJPEG = try renderSyntheticDocumentJPEG(labels: [("ORIGINAL SNAPSHOT", CGPoint(x: 0.1, y: 0.6), 48)])
+        let newJPEG = try renderSyntheticDocumentJPEG(labels: [("RETAKEN VERSION", CGPoint(x: 0.1, y: 0.6), 48)])
+
+        var doc = try await repo.createDocument(title: "Concurrent Export Test")
+        let (d1, p1) = try await repo.appendCapturedPage(to: doc.id, originalData: oldJPEG)
+        doc = d1
+        let ocr1 = try LocalOCREngine.recognizeText(imageURL: repo.originalFileURL(docID: doc.id, page: p1), processingRevision: 1)
+        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: p1.id, record: ocr1).document
+
+        // Acquire lease BEFORE user retakes & deletes page!
+        let lease = try await repo.acquireExportLease(for: doc.id)
+        let leaseAssetPath = lease.pages[0].assetURL.path
+        XCTAssertTrue(FileManager.default.fileExists(atPath: leaseAssetPath))
+
+        // Concurrent retake + delete while export lease is active!
+        _ = try await repo.retakePage(docID: doc.id, pageID: p1.id, newOriginalData: newJPEG)
+        _ = try await repo.deletePage(docID: doc.id, pageID: p1.id)
+
+        // P0.1: Stale OCR on deleted page MUST be discarded!
+        let deadCommit = try await repo.saveOCRRecord(docID: doc.id, pageID: p1.id, record: ocr1)
+        XCTAssertFalse(deadCommit.committed)
+
+        // P0.2: Leased export MUST STILL SUCCEED coherently with original snapshot!
+        let outPDF = tmpDir.appendingPathComponent("leased.pdf")
+        let res = try await SearchablePDFEngine.exportLeasedPDF(lease: lease, repository: repo, destinationURL: outPDF)
+        XCTAssertEqual(res.pageCount, 1)
+        XCTAssertTrue((PDFDocument(url: outPDF)?.string ?? "").uppercased().contains("ORIGINAL"))
+
+        // P0.4: Crash recovery MUST NOT resurrect the intentionally deleted page (tombstone check)!
+        let rec = try await repo.recoverInterruptedWrites()
+        XCTAssertEqual(rec.salvagedPageCount, 0)
+        let reloaded = try await repo.loadDocument(id: doc.id)
+        XCTAssertTrue(reloaded.pages.isEmpty, "Deleted page must NEVER be resurrected by crash recovery!")
+    }
+
+    func testRedTeamTransparentPNGOnWhiteAndMultilingualUnicodeSearch() async throws {
+        let (repo, tmpDir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Render a transparent PNG (alpha = 0 background!) with accented multilingual text
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(data: nil, width: 1200, height: 800, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.clear(CGRect(x: 0, y: 0, width: 1200, height: 800)) // 100% transparent background!
+        let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 52, nil)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: "Café résumé naïve", attributes: [
+            .font: font, .foregroundColor: CGColor(gray: 0.05, alpha: 1.0),
+        ]))
+        ctx.textPosition = CGPoint(x: 100, y: 400)
+        CTLineDraw(line, ctx)
+        let pngData = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(pngData, UTType.png.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, ctx.makeImage()!, nil)
+        CGImageDestinationFinalize(dest)
+
+        var doc = try await repo.createDocument(title: "Multilingual PNG")
+        let (d1, p1) = try await repo.appendCapturedPage(to: doc.id, originalData: pngData as Data, fileExtension: "png")
+        doc = d1
+        let ocr = OCRPageRecord(
+            processingRevision: 1,
+            lines: [OCRLineRecord(text: "Café résumé naïve façade", box: NormalizedRect(x: 0.08, y: 0.45, width: 0.75, height: 0.08), confidence: 0.99)]
+        )
+        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: p1.id, record: ocr).document
+
+        let outPDF = tmpDir.appendingPathComponent("multilingual_png.pdf")
+        let res = try await SearchablePDFEngine.exportPDF(document: doc, repository: repo, destinationURL: outPDF)
+        XCTAssertEqual(res.pageCount, 1)
+        let txt = (PDFDocument(url: outPDF)?.string ?? "").precomposedStringWithCanonicalMapping
+        XCTAssertTrue(txt.contains("Café") && txt.contains("résumé") && txt.contains("naïve"), "Multilingual Unicode failed roundtrip: \(txt)")
+    }
+
+    // MARK: - 10. M1.1 Red Team: EXIF Orientation 6 JPEG, Rotated PDF Import & Corrupt Asset Safety
+
+    func testRedTeamEXIFOrientation6AlignedOCRAndPDF() async throws {
+        let (repo, tmpDir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Render an upright portrait page, rotate its raw pixels 90° CCW, and tag EXIF Orientation = 6 (90° CW)
+        // just like an iPhone portrait camera capture!
+        let uprightJPEG = try renderSyntheticDocumentJPEG(
+            width: 1000,
+            height: 1400,
+            labels: [
+                ("EXIF HEADER TOP", CGPoint(x: 0.12, y: 0.86), 44),
+                ("EXIF FOOTER BOT", CGPoint(x: 0.12, y: 0.12), 44),
+            ]
+        )
+        guard let src = CGImageSourceCreateWithData(uprightJPEG as CFData, nil),
+              let uprightCG = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return XCTFail("Failed to decode upright test image")
+        }
+        // Raw buffer is 1400x1000 rotated 90° CCW so EXIF Orientation 6 brings it back upright (1000x1400)!
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: 1400, height: 1000, bitsPerComponent: 8, bytesPerRow: 0,
+            space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return XCTFail("Failed to create rotated context") }
+        ctx.translateBy(x: 1400, y: 0)
+        ctx.rotate(by: .pi / 2)
+        ctx.draw(uprightCG, in: CGRect(x: 0, y: 0, width: 1000, height: 1400))
+        guard let rawRotated = ctx.makeImage() else { return XCTFail("Failed to make rotated image") }
+
+        let exif6Data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(exif6Data, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return XCTFail("Failed to make JPEG destination")
+        }
+        let destProps: [CFString: Any] = [
+            kCGImagePropertyOrientation: Int(6),
+            kCGImageDestinationLossyCompressionQuality: 0.9,
+        ]
+        CGImageDestinationAddImage(dest, rawRotated, destProps as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        var doc = try await repo.createDocument(title: "EXIF 6 Orientation Check")
+        let (d1, page) = try await repo.appendCapturedPage(to: doc.id, originalData: exif6Data as Data)
+        doc = d1
+
+        let origURL = repo.originalFileURL(docID: doc.id, page: page)
+        let ocr = try LocalOCREngine.recognizeText(imageURL: origURL, processingRevision: page.edits.processingRevision)
+        XCTAssertTrue(ocr.fullText.uppercased().contains("EXIF HEADER"), "OCR failed on EXIF-6 image: \(ocr.fullText)")
+        XCTAssertTrue(ocr.fullText.uppercased().contains("EXIF FOOTER"), "OCR missed footer on EXIF-6 image: \(ocr.fullText)")
+        doc = try await repo.saveOCRRecord(docID: doc.id, pageID: page.id, record: ocr).document
+
+        let outPDF = tmpDir.appendingPathComponent("exif6.pdf")
+        let res = try await SearchablePDFEngine.exportPDF(document: doc, repository: repo, destinationURL: outPDF)
+        XCTAssertEqual(res.pageCount, 1)
+
+        guard let pdf = PDFDocument(url: outPDF), let pdfPage = pdf.page(at: 0) else {
+            return XCTFail("Failed to reopen EXIF-6 exported PDF")
+        }
+        let bounds = pdfPage.bounds(for: .mediaBox)
+        XCTAssertGreaterThan(bounds.height, bounds.width, "EXIF-6 portrait page must export as portrait, not sideways!")
+        let headerMatches = pdf.findString("HEADER", withOptions: [.caseInsensitive])
+        let footerMatches = pdf.findString("FOOTER", withOptions: [.caseInsensitive])
+        XCTAssertFalse(headerMatches.isEmpty)
+        XCTAssertFalse(footerMatches.isEmpty)
+        XCTAssertGreaterThan(headerMatches[0].bounds(for: pdfPage).midY, footerMatches[0].bounds(for: pdfPage).midY)
+    }
+
+    func testRedTeamRotatedImportedPDFVectorPassthrough() async throws {
+        let (repo, tmpDir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Build a synthetic source PDF with real vector text and /Rotate = 90
+        let srcPDFURL = tmpDir.appendingPathComponent("source_rotated.pdf")
+        var box = CGRect(x: 0, y: 0, width: 792, height: 612)
+        guard let ctx = CGContext(srcPDFURL as CFURL, mediaBox: &box, nil) else {
+            return XCTFail("Could not create synthetic source PDF")
+        }
+        ctx.beginPDFPage(nil)
+        let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 36, nil)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: "VECTOR IMPORT PRESERVED", attributes: [
+            .font: font, .foregroundColor: CGColor(gray: 0.1, alpha: 1.0),
+        ]))
+        ctx.textPosition = CGPoint(x: 72, y: 300)
+        CTLineDraw(line, ctx)
+        ctx.endPDFPage()
+        ctx.closePDF()
+
+        guard let pdfDoc = PDFDocument(url: srcPDFURL), let p0 = pdfDoc.page(at: 0) else {
+            return XCTFail("Failed to reopen synthetic source PDF")
+        }
+        p0.rotation = 90
+        XCTAssertTrue(pdfDoc.write(to: srcPDFURL))
+        let pdfBytes = try Data(contentsOf: srcPDFURL)
+
+        let doc = try await repo.createDocument(title: "Imported Rotated PDF")
+        let (d1, _) = try await repo.appendCapturedPage(
+            to: doc.id,
+            originalData: pdfBytes,
+            fileExtension: "pdf",
+            sourceKind: .pdfImport,
+            sourcePDFPageIndex: 0
+        )
+
+        let outPDF = tmpDir.appendingPathComponent("passthrough_out.pdf")
+        let res = try await SearchablePDFEngine.exportPDF(document: d1, repository: repo, destinationURL: outPDF)
+        XCTAssertEqual(res.pageCount, 1)
+        guard let exported = PDFDocument(url: outPDF), let ep0 = exported.page(at: 0) else {
+            return XCTFail("Failed to open passthrough PDF")
+        }
+        XCTAssertTrue((exported.string ?? "").uppercased().contains("VECTOR IMPORT PRESERVED"))
+        let eb = ep0.bounds(for: .mediaBox)
+        XCTAssertGreaterThan(eb.height, eb.width, "Rotated 792x612 (/Rotate 90) page must export upright portrait!")
+    }
+
+    func testRedTeamCorruptAndTruncatedAssetsFailGracefully() async throws {
+        let (repo, tmpDir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let garbage = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x00]) // truncated JPEG header
+        let doc = try await repo.createDocument(title: "Corrupt Asset Check")
+        let (d1, page) = try await repo.appendCapturedPage(to: doc.id, originalData: garbage)
+
+        XCTAssertThrowsError(try LocalOCREngine.recognizeText(
+            imageURL: repo.originalFileURL(docID: d1.id, page: page),
+            processingRevision: 1
+        ))
+
+        let outPDF = tmpDir.appendingPathComponent("corrupt_out.pdf")
+        do {
+            _ = try await SearchablePDFEngine.exportPDF(document: d1, repository: repo, destinationURL: outPDF)
+            XCTFail("Expected unreadablePageAsset error on corrupt bytes")
+        } catch let err as PDFExportError {
+            if case .unreadablePageAsset = err {
+                // Expected clean typed failure!
+            } else {
+                XCTFail("Unexpected PDFExportError: \(err)")
+            }
+        }
+    }
+
+    private func currentPhysicalFootprintMiB() -> Double {
+        Self.samplePhysicalFootprintMiB()
+    }
+
+    private static func samplePhysicalFootprintMiB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size) / 4
         let kerr = withUnsafeMutablePointer(to: &info) {
             $0.withMemoryRebound(to: integer_t.self, capacity: 1) {
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
             }
         }
         guard kerr == KERN_SUCCESS else { return 0 }
-        return Double(info.resident_size) / (1024.0 * 1024.0)
+        return Double(info.phys_footprint) / (1024.0 * 1024.0)
     }
 }

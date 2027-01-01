@@ -63,7 +63,28 @@ public enum SearchablePDFEngine {
         options: PDFExportOptions = PDFExportOptions(),
         onProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> PDFExportResult {
-        guard !document.pages.isEmpty else { throw PDFExportError.emptyDocument }
+        // Acquire a coherent immutable export lease so concurrent retakes/deletes cannot corrupt this export (P0.2)!
+        let lease = try await repository.acquireExportLease(for: document.id)
+        return try await exportLeasedPDF(
+            lease: lease,
+            repository: repository,
+            destinationURL: destinationURL,
+            options: options,
+            onProgress: onProgress
+        )
+    }
+
+    public static func exportLeasedPDF(
+        lease: ExportLease,
+        repository: DocumentRepository,
+        destinationURL: URL,
+        options: PDFExportOptions = PDFExportOptions(),
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> PDFExportResult {
+        guard !lease.pages.isEmpty else {
+            await repository.releaseExportLease(lease.leaseID)
+            throw PDFExportError.emptyDocument
+        }
 
         let fm = FileManager.default
         let destDir = destinationURL.deletingLastPathComponent()
@@ -73,19 +94,16 @@ public enum SearchablePDFEngine {
 
         var auxInfo: [CFString: Any] = [
             kCGPDFContextCreator: "Paperkeep (100% On-Device)",
-            kCGPDFContextTitle: document.title,
+            kCGPDFContextTitle: lease.documentTitle,
         ]
         var isEncrypted = false
         if let pwd = options.userPassword, !pwd.isEmpty {
-            // Single-pass streaming encryption via Apple CGPDFContext (standard PDF 1.4 128-bit /V 2 /R 3).
-            // Never claim AES-256 unless backed by an explicit AES-256 PDF writer.
             auxInfo[kCGPDFContextUserPassword] = pwd
             auxInfo[kCGPDFContextOwnerPassword] = UUID().uuidString + pwd
             auxInfo[kCGPDFContextEncryptionKeyLength] = 128
             isEncrypted = true
         }
 
-        // Pre-resolve file paths and OCR payloads lazily per page without holding decoded images!
         let defaultMediaBox = CGRect(
             x: 0,
             y: 0,
@@ -95,6 +113,7 @@ public enum SearchablePDFEngine {
 
         var box = defaultMediaBox
         guard let pdfContext = CGContext(tempURL as CFURL, mediaBox: &box, auxInfo as CFDictionary) else {
+            await repository.releaseExportLease(lease.leaseID)
             throw PDFExportError.contextCreationFailed
         }
 
@@ -102,62 +121,66 @@ public enum SearchablePDFEngine {
         var searchablePages = 0
         var skippedStalePages = 0
 
-        // Special clean layout: 2-sided Card (e.g., Medicare / Driver's License / Insurance) on ONE printable sheet!
-        if document.kind == .cardDualSided && options.combineDualSidedCardOnOneSheet && document.pages.count <= 2 {
-            let frontPage = document.pages[0]
-            let backPage = document.pages.count == 2 ? document.pages[1] : nil
-            let frontOCR = options.includeSearchableText ? await repository.loadOCRRecord(docID: document.id, pageID: frontPage.id) : nil
-            let backOCR = (backPage != nil && options.includeSearchableText) ? await repository.loadOCRRecord(docID: document.id, pageID: backPage!.id) : nil
+        do {
+            if lease.documentKind == .cardDualSided && options.combineDualSidedCardOnOneSheet && lease.pages.count <= 2 {
+                let frontSnap = lease.pages[0]
+                let backSnap = lease.pages.count == 2 ? lease.pages[1] : nil
+                let frontOCR = (options.includeSearchableText && frontSnap.ocrURL != nil)
+                    ? await repository.loadOCRRecord(from: frontSnap.ocrURL!) : nil
+                let backOCR = (options.includeSearchableText && backSnap?.ocrURL != nil)
+                    ? await repository.loadOCRRecord(from: backSnap!.ocrURL!) : nil
 
-            let frontURL = repository.processedFileURL(docID: document.id, page: frontPage) ?? repository.originalFileURL(docID: document.id, page: frontPage)
-            let backURL = backPage.map { repository.processedFileURL(docID: document.id, page: $0) ?? repository.originalFileURL(docID: document.id, page: $0) }
-
-            let sheetBox = CGRect(
-                x: 0,
-                y: 0,
-                width: options.paperSize.pointsSize?.width ?? 612.0,
-                height: options.paperSize.pointsSize?.height ?? 792.0
-            )
-            let stats = try renderDualSidedCardSheet(
-                context: pdfContext,
-                sheetBox: sheetBox,
-                frontPage: frontPage,
-                frontURL: frontURL,
-                frontOCR: frontOCR,
-                backPage: backPage,
-                backURL: backURL,
-                backOCR: backOCR,
-                options: options
-            )
-            outputPageCount = 1
-            searchablePages += stats.searchable ? 1 : 0
-            skippedStalePages += stats.skippedStale
-            onProgress?(document.pages.count, document.pages.count)
-        } else {
-            let total = document.pages.count
-            for (idx, page) in document.pages.enumerated() {
-                if Task.isCancelled {
-                    pdfContext.closePDF()
-                    throw PDFExportError.cancelled
-                }
-                let ocr = options.includeSearchableText ? await repository.loadOCRRecord(docID: document.id, pageID: page.id) : nil
-                let imageURL = repository.processedFileURL(docID: document.id, page: page) ?? repository.originalFileURL(docID: document.id, page: page)
-
-                let pageStats = try renderSinglePage(
+                let sheetBox = CGRect(
+                    x: 0,
+                    y: 0,
+                    width: options.paperSize.pointsSize?.width ?? 612.0,
+                    height: options.paperSize.pointsSize?.height ?? 792.0
+                )
+                let stats = try renderDualSidedCardSheet(
                     context: pdfContext,
-                    page: page,
-                    assetURL: imageURL,
-                    ocr: ocr,
+                    sheetBox: sheetBox,
+                    frontPage: frontSnap.page,
+                    frontURL: frontSnap.assetURL,
+                    frontOCR: frontOCR,
+                    backPage: backSnap?.page,
+                    backURL: backSnap?.assetURL,
+                    backOCR: backOCR,
                     options: options
                 )
-                outputPageCount += 1
-                if pageStats.searchable { searchablePages += 1 }
-                skippedStalePages += pageStats.skippedStale
-                onProgress?(idx + 1, total)
-            }
-        }
+                outputPageCount = 1
+                searchablePages += stats.searchable ? 1 : 0
+                skippedStalePages += stats.skippedStale
+                onProgress?(lease.pages.count, lease.pages.count)
+            } else {
+                let total = lease.pages.count
+                for (idx, snap) in lease.pages.enumerated() {
+                    if Task.isCancelled {
+                        pdfContext.closePDF()
+                        await repository.releaseExportLease(lease.leaseID)
+                        throw PDFExportError.cancelled
+                    }
+                    let ocr = (options.includeSearchableText && snap.ocrURL != nil)
+                        ? await repository.loadOCRRecord(from: snap.ocrURL!) : nil
 
-        pdfContext.closePDF()
+                    let pageStats = try renderSinglePage(
+                        context: pdfContext,
+                        page: snap.page,
+                        assetURL: snap.assetURL,
+                        ocr: ocr,
+                        options: options
+                    )
+                    outputPageCount += 1
+                    if pageStats.searchable { searchablePages += 1 }
+                    skippedStalePages += pageStats.skippedStale
+                    onProgress?(idx + 1, total)
+                }
+            }
+            pdfContext.closePDF()
+        } catch {
+            await repository.releaseExportLease(lease.leaseID)
+            throw error
+        }
+        await repository.releaseExportLease(lease.leaseID)
 
         // Validate output PDF before atomic publish (so corrupt exports never overwrite good files!).
         guard let checkDoc = PDFDocument(url: tempURL) else {
@@ -204,7 +227,7 @@ public enum SearchablePDFEngine {
         options: PDFExportOptions
     ) throws -> (searchable: Bool, skippedStale: Int) {
         try autoreleasepool {
-            // Preserve vector/text imported PDF page cleanly when unedited!
+            // Preserve vector/text imported PDF page cleanly when unedited — honoring /Rotate & nonzero box origins!
             if page.sourceKind == .pdfImport,
                let srcIdx = page.sourcePDFPageIndex,
                page.processedFilename == nil,
@@ -212,13 +235,19 @@ public enum SearchablePDFEngine {
                page.edits.cropQuad == .fullFrame,
                let srcPDF = CGPDFDocument(assetURL as CFURL),
                let pdfPage = srcPDF.page(at: srcIdx + 1) {
-                var mediaBox = pdfPage.getBoxRect(.mediaBox)
-                if mediaBox.width <= 0 || mediaBox.height <= 0 {
-                    mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
-                }
-                context.beginPDFPage([kCGPDFContextMediaBox as String: NSValueFromCGRect(mediaBox)] as CFDictionary)
+                let rawBox = pdfPage.getBoxRect(.cropBox)
+                let rotAngle = abs(pdfPage.rotationAngle) % 360
+                let swapped = (rotAngle == 90 || rotAngle == 270)
+                let rawW = max(1.0, min(rawBox.width, 4000.0))
+                let rawH = max(1.0, min(rawBox.height, 4000.0))
+                let uprightBox = CGRect(x: 0, y: 0, width: swapped ? rawH : rawW, height: swapped ? rawW : rawH)
+                context.beginPDFPage([kCGPDFContextMediaBox as String: NSValueFromCGRect(uprightBox)] as CFDictionary)
+                context.saveGState()
+                let xform = pdfPage.getDrawingTransform(.cropBox, rect: uprightBox, rotate: 0, preserveAspectRatio: true)
+                context.concatenate(xform)
                 context.drawPDFPage(pdfPage)
-                drawSignatures(page.edits.signatures, in: mediaBox, context: context)
+                context.restoreGState()
+                drawSignatures(page.edits.signatures, in: uprightBox, context: context)
                 context.endPDFPage()
                 return (true, 0)
             }
@@ -357,7 +386,9 @@ public enum SearchablePDFEngine {
                 guard pdfRect.width > 0.5, pdfRect.height > 0.5 else { continue }
 
                 let fontSize = max(4.0, pdfRect.height * 0.88)
-                let font = CTFontCreateWithName("Helvetica" as CFString, fontSize, nil)
+                let baseFont = CTFontCreateWithName("Helvetica" as CFString, fontSize, nil)
+                let cfStr = text as CFString
+                let font = CTFontCreateForString(baseFont, cfStr, CFRange(location: 0, length: CFStringGetLength(cfStr)))
                 let attrs: [NSAttributedString.Key: Any] = [.font: font]
                 let attrStr = NSAttributedString(string: text, attributes: attrs)
                 let ctLine = CTLineCreateWithAttributedString(attrStr)

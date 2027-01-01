@@ -4,6 +4,7 @@ public enum RepositoryError: Error, LocalizedError, Sendable {
     case documentNotFound(UUID)
     case pageNotFound(UUID)
     case invalidImagePayload
+    case staleRevisionIgnored
     case ioFailure(String)
 
     public var errorDescription: String? {
@@ -11,6 +12,7 @@ public enum RepositoryError: Error, LocalizedError, Sendable {
         case .documentNotFound: return "That scan could not be found."
         case .pageNotFound: return "That page could not be found."
         case .invalidImagePayload: return "The image data could not be saved."
+        case .staleRevisionIgnored: return "The page was edited before background work finished."
         case .ioFailure(let msg): return "Storage error: \(msg)"
         }
     }
@@ -28,8 +30,24 @@ public struct RecoveryReport: Equatable, Sendable {
     }
 }
 
-/// Crash-safe, file-backed document repository.
-/// Guarantees every committed page survives app termination, OCR failure, or export failure.
+/// Immutable export snapshot leased by `DocumentRepository` so concurrent retakes/deletes
+/// NEVER corrupt an in-flight PDF export (P0.2).
+public struct ExportPageSnapshot: Sendable {
+    public var page: ScannedPage
+    public var assetURL: URL
+    public var ocrURL: URL?
+}
+
+public struct ExportLease: Sendable {
+    public var leaseID: UUID
+    public var documentID: UUID
+    public var documentTitle: String
+    public var documentKind: DocumentKind
+    public var pages: [ExportPageSnapshot]
+}
+
+/// Crash-safe, file-backed document repository with immutable revision-addressed assets,
+/// export leases, revision-checked async commits, and durable deletion tombstones.
 public actor DocumentRepository {
     public let rootURL: URL
     public let documentsURL: URL
@@ -37,6 +55,10 @@ public actor DocumentRepository {
     private let fm = FileManager.default
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+
+    /// Active export leases pinning immutable file paths so concurrent edits cannot delete them mid-export.
+    private var activeLeasePaths: [UUID: Set<String>] = [:]
+    private var deferredDeletePaths: Set<String> = []
 
     public init(rootURL: URL) throws {
         self.rootURL = rootURL
@@ -52,7 +74,7 @@ public actor DocumentRepository {
         try fm.createDirectory(at: exportsURL, withIntermediateDirectories: true)
     }
 
-    // MARK: - Paths
+    // MARK: - Paths (Revision-Addressed Immutable Assets!)
 
     public nonisolated func documentDirectory(for docID: UUID) -> URL {
         documentsURL.appendingPathComponent(docID.uuidString, isDirectory: true)
@@ -82,8 +104,74 @@ public actor DocumentRepository {
         return pageDirectory(docID: docID, pageID: page.id).appendingPathComponent(fn)
     }
 
-    public nonisolated func ocrFileURL(docID: UUID, pageID: UUID) -> URL {
-        pageDirectory(docID: docID, pageID: pageID).appendingPathComponent("ocr.json")
+    public nonisolated func ocrFileURL(docID: UUID, pageID: UUID, revision: Int) -> URL {
+        pageDirectory(docID: docID, pageID: pageID).appendingPathComponent("ocr_r\(revision).json")
+    }
+
+    // MARK: - Export Leases (P0.2)
+
+    private func canonicalPath(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    /// Acquire an immutable export snapshot pinned against concurrent retakes, crops, or page deletions.
+    public func acquireExportLease(for docID: UUID) throws -> ExportLease {
+        let doc = try loadDocument(id: docID)
+        let leaseID = UUID()
+        var pinned = Set<String>()
+        var snaps: [ExportPageSnapshot] = []
+
+        for page in doc.pages {
+            let assetURL = processedFileURL(docID: docID, page: page) ?? originalFileURL(docID: docID, page: page)
+            pinned.insert(canonicalPath(assetURL))
+            var ocrURL: URL?
+            if let rev = page.ocrRevision, page.hasFreshOCR {
+                let candidate = ocrFileURL(docID: docID, pageID: page.id, revision: rev)
+                if fm.fileExists(atPath: candidate.path) {
+                    ocrURL = candidate
+                    pinned.insert(canonicalPath(candidate))
+                }
+            }
+            snaps.append(ExportPageSnapshot(page: page, assetURL: assetURL, ocrURL: ocrURL))
+        }
+        activeLeasePaths[leaseID] = pinned
+        return ExportLease(
+            leaseID: leaseID,
+            documentID: doc.id,
+            documentTitle: doc.title,
+            documentKind: doc.kind,
+            pages: snaps
+        )
+    }
+
+    public func releaseExportLease(_ leaseID: UUID) {
+        activeLeasePaths.removeValue(forKey: leaseID)
+        flushDeferredDeletes()
+    }
+
+    private func isPathPinned(_ path: String) -> Bool {
+        activeLeasePaths.values.contains { $0.contains(path) }
+    }
+
+    private func scheduleRemoveIfUnpinned(_ url: URL) {
+        let cp = canonicalPath(url)
+        if isPathPinned(cp) {
+            deferredDeletePaths.insert(cp)
+        } else {
+            try? fm.removeItem(atPath: cp)
+        }
+    }
+
+    private func flushDeferredDeletes() {
+        var remaining = Set<String>()
+        for path in deferredDeletePaths {
+            if isPathPinned(path) {
+                remaining.insert(path)
+            } else {
+                try? fm.removeItem(atPath: path)
+            }
+        }
+        deferredDeletePaths = remaining
     }
 
     // MARK: - Atomic Persistence
@@ -125,7 +213,6 @@ public actor DocumentRepository {
         return try decoder.decode(ScanDocument.self, from: data)
     }
 
-    /// List active (non-trashed) or trashed documents ordered by most recently updated.
     public func listDocuments(includeTrashed: Bool = false, onlyTrashed: Bool = false) throws -> [ScanDocument] {
         guard let entries = try? fm.contentsOfDirectory(at: documentsURL, includingPropertiesForKeys: nil) else {
             return []
@@ -146,7 +233,6 @@ public actor DocumentRepository {
         return docs.sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    /// Commit original image bytes to disk FIRST before updating manifest — crash-safe page durability!
     public func appendCapturedPage(
         to docID: UUID,
         originalData: Data,
@@ -160,7 +246,7 @@ public actor DocumentRepository {
         guard !originalData.isEmpty else { throw RepositoryError.invalidImagePayload }
         var doc = try loadDocument(id: docID)
         let pageID = UUID()
-        let filename = "original.\(fileExtension)"
+        let filename = "original_r1.\(fileExtension)"
         let page = ScannedPage(
             id: pageID,
             sourceKind: sourceKind,
@@ -178,52 +264,118 @@ public actor DocumentRepository {
         return (doc, page)
     }
 
+    /// Replace a page's original photo during Retake without mutating any active export lease's files!
+    public func retakePage(
+        docID: UUID,
+        pageID: UUID,
+        newOriginalData: Data,
+        fileExtension: String = "jpg"
+    ) throws -> ScanDocument {
+        guard !newOriginalData.isEmpty else { throw RepositoryError.invalidImagePayload }
+        var doc = try loadDocument(id: docID)
+        guard let idx = doc.pages.firstIndex(where: { $0.id == pageID }) else {
+            throw RepositoryError.pageNotFound(pageID)
+        }
+        let oldOrigURL = originalFileURL(docID: docID, page: doc.pages[idx])
+        let oldProcURL = processedFileURL(docID: docID, page: doc.pages[idx])
+        let nextRev = doc.pages[idx].edits.processingRevision + 1
+        let newOrigName = "original_r\(nextRev).\(fileExtension)"
+        let newOrigURL = pageDirectory(docID: docID, pageID: pageID).appendingPathComponent(newOrigName)
+
+        try writeAtomic(newOriginalData, to: newOrigURL)
+        doc.pages[idx].originalFilename = newOrigName
+        doc.pages[idx].edits.processingRevision = nextRev
+        doc.pages[idx].edits.cropQuad = .fullFrame
+        doc.pages[idx].edits.rotationDegrees = 0
+        doc.pages[idx].processedFilename = nil
+        doc.pages[idx].ocrRevision = nil
+        doc.updatedAt = Date()
+        try saveManifest(doc)
+
+        scheduleRemoveIfUnpinned(oldOrigURL)
+        if let oldProcURL { scheduleRemoveIfUnpinned(oldProcURL) }
+        return doc
+    }
+
+    /// Delete a page with durable tombstone AND lease-aware deferred file cleanup!
+    public func deletePage(docID: UUID, pageID: UUID) throws -> (ScanDocument, ScannedPage) {
+        var doc = try loadDocument(id: docID)
+        guard let removed = DocumentMutationEngine.removePage(in: &doc, pageID: pageID) else {
+            throw RepositoryError.pageNotFound(pageID)
+        }
+        try saveManifest(doc)
+        let pDir = pageDirectory(docID: docID, pageID: pageID)
+        if let files = try? fm.contentsOfDirectory(at: pDir, includingPropertiesForKeys: nil) {
+            for f in files { scheduleRemoveIfUnpinned(f) }
+        }
+        return (doc, removed)
+    }
+
+    /// Commit revision-addressed processed JPEG & thumbnail ONLY if page still exists at `expectedRevision` (P0.1).
+    @discardableResult
     public func saveProcessedAssets(
         docID: UUID,
         pageID: UUID,
+        expectedRevision: Int,
         processedData: Data,
         thumbnailData: Data?,
         pixelWidth: Int,
         pixelHeight: Int
-    ) throws -> ScanDocument {
+    ) throws -> (document: ScanDocument, committed: Bool) {
         var doc = try loadDocument(id: docID)
-        guard let idx = doc.pages.firstIndex(where: { $0.id == pageID }) else {
-            throw RepositoryError.pageNotFound(pageID)
+        guard let idx = doc.pages.firstIndex(where: { $0.id == pageID }),
+              doc.pages[idx].edits.processingRevision == expectedRevision else {
+            return (doc, false)
         }
         let dir = pageDirectory(docID: docID, pageID: pageID)
-        try writeAtomic(processedData, to: dir.appendingPathComponent("processed.jpg"))
-        doc.pages[idx].processedFilename = "processed.jpg"
+        let oldProc = processedFileURL(docID: docID, page: doc.pages[idx])
+        let procName = "processed_r\(expectedRevision).jpg"
+        try writeAtomic(processedData, to: dir.appendingPathComponent(procName))
+        doc.pages[idx].processedFilename = procName
         doc.pages[idx].pixelWidth = pixelWidth
         doc.pages[idx].pixelHeight = pixelHeight
         if let thumb = thumbnailData {
-            try writeAtomic(thumb, to: dir.appendingPathComponent("thumbnail.jpg"))
-            doc.pages[idx].thumbnailFilename = "thumbnail.jpg"
+            let thumbName = "thumb_r\(expectedRevision).jpg"
+            try writeAtomic(thumb, to: dir.appendingPathComponent(thumbName))
+            doc.pages[idx].thumbnailFilename = thumbName
         }
         doc.updatedAt = Date()
         try saveManifest(doc)
-        return doc
+        if let oldProc, oldProc.lastPathComponent != procName {
+            scheduleRemoveIfUnpinned(oldProc)
+        }
+        return (doc, true)
     }
 
-    public func saveOCRRecord(docID: UUID, pageID: UUID, record: OCRPageRecord) throws -> ScanDocument {
+    /// Revision-checked async OCR commit (P0.1): discards stale OCR if page was cropped, retaken, or deleted!
+    @discardableResult
+    public func saveOCRRecord(docID: UUID, pageID: UUID, record: OCRPageRecord) throws -> (document: ScanDocument, committed: Bool) {
         var doc = try loadDocument(id: docID)
         guard let idx = doc.pages.firstIndex(where: { $0.id == pageID }) else {
-            throw RepositoryError.pageNotFound(pageID)
+            // Page was deleted while OCR was in flight -> silently discard stale result!
+            return (doc, false)
+        }
+        guard record.processingRevision == doc.pages[idx].edits.processingRevision else {
+            // Page was cropped/rotated/retaken while OCR was in flight -> discard stale OCR!
+            return (doc, false)
         }
         let data = try encoder.encode(record)
-        try writeAtomic(data, to: ocrFileURL(docID: docID, pageID: pageID))
-        // Only mark OCR current if its processingRevision still matches the page's active edits!
-        if record.processingRevision == doc.pages[idx].edits.processingRevision {
-            doc.pages[idx].ocrRevision = record.processingRevision
-        }
+        let dest = ocrFileURL(docID: docID, pageID: pageID, revision: record.processingRevision)
+        try writeAtomic(data, to: dest)
+        doc.pages[idx].ocrRevision = record.processingRevision
         doc.updatedAt = Date()
         try saveManifest(doc)
-        return doc
+        return (doc, true)
     }
 
-    public func loadOCRRecord(docID: UUID, pageID: UUID) -> OCRPageRecord? {
-        let url = ocrFileURL(docID: docID, pageID: pageID)
+    public func loadOCRRecord(from url: URL) -> OCRPageRecord? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? decoder.decode(OCRPageRecord.self, from: data)
+    }
+
+    public func loadOCRRecord(docID: UUID, page: ScannedPage) -> OCRPageRecord? {
+        guard let rev = page.ocrRevision, page.hasFreshOCR else { return nil }
+        return loadOCRRecord(from: ocrFileURL(docID: docID, pageID: page.id, revision: rev))
     }
 
     // MARK: - 30-Day Recoverable Trash Archive
@@ -251,20 +403,16 @@ public actor DocumentRepository {
         }
     }
 
-    // MARK: - Startup Crash Recovery
+    // MARK: - Startup Crash Recovery (Respecting Deletion Tombstones P0.4!)
 
-    /// Cleans interrupted `.tmp` files, salvages committed page directories whose manifest write
-    /// crashed mid-session, and purges Trash items older than `trashRetentionDays` (default 30).
     public func recoverInterruptedWrites(now: Date = Date(), trashRetentionDays: Int = 30) throws -> RecoveryReport {
         var report = RecoveryReport()
         guard let docDirs = try? fm.contentsOfDirectory(at: documentsURL, includingPropertiesForKeys: nil) else {
             return report
         }
-
         let cutoff = now.addingTimeInterval(-Double(trashRetentionDays) * 86_400.0)
 
         for dir in docDirs {
-            // 1. Clean any leftover temp files inside document directory tree
             if let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: nil) {
                 for case let fileURL as URL in enumerator {
                     if fileURL.lastPathComponent.hasSuffix(".tmp") {
@@ -283,27 +431,29 @@ public actor DocumentRepository {
                let decoded = try? decoder.decode(ScanDocument.self, from: data) {
                 doc = decoded
             } else if let docUUID = UUID(uuidString: dir.lastPathComponent), !pageSubdirs.isEmpty {
-                // Manifest was lost/corrupted while pages exist on disk -> salvage into recovered document!
                 doc = ScanDocument(id: docUUID, title: "Recovered Scan", createdAt: now, updatedAt: now)
             } else {
                 continue
             }
 
-            // 2. Purge expired trash older than 30 days
             if let trashedAt = doc.trashedAt, trashedAt < cutoff {
                 try? fm.removeItem(at: dir)
                 report.purgedExpiredTrashCount += 1
                 continue
             }
 
-            // 3. Salvage any orphaned committed page directories not yet listed in manifest.json
             let knownIDs = Set(doc.pages.map(\.id))
             var modified = false
             for pDir in pageSubdirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                 guard let pid = UUID(uuidString: pDir.lastPathComponent), !knownIDs.contains(pid) else { continue }
-                let candidates = ["original.heic", "original.jpg", "original.png", "original.pdf"]
-                if let found = candidates.first(where: { fm.fileExists(atPath: pDir.appendingPathComponent($0).path) }) {
-                    let salvaged = ScannedPage(id: pid, originalFilename: found)
+                // P0.4: NEVER resurrect a page that has a durable deletion tombstone!
+                if doc.deletedPageIDs.contains(pid) {
+                    try? fm.removeItem(at: pDir)
+                    continue
+                }
+                let files = (try? fm.contentsOfDirectory(atPath: pDir.path)) ?? []
+                if let orig = files.sorted().first(where: { $0.hasPrefix("original") && !$0.hasSuffix(".tmp") }) {
+                    let salvaged = ScannedPage(id: pid, originalFilename: orig)
                     doc.pages.append(salvaged)
                     report.salvagedPageCount += 1
                     modified = true

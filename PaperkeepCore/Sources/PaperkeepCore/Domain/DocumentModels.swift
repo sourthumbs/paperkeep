@@ -316,6 +316,8 @@ public struct ScanDocument: Codable, Hashable, Sendable, Identifiable {
     public var createdAt: Date
     public var updatedAt: Date
     public var pages: [ScannedPage]
+    /// Durable deletion tombstones so crash recovery NEVER resurrects an intentionally deleted page (P0.4).
+    public var deletedPageIDs: Set<UUID>
     public var receiptInfo: ExtractedReceiptInfo?
     public var contactInfo: ExtractedContactInfo?
     /// Non-nil when soft-deleted into the 30-day recoverable Trash Archive.
@@ -328,6 +330,7 @@ public struct ScanDocument: Codable, Hashable, Sendable, Identifiable {
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
         pages: [ScannedPage] = [],
+        deletedPageIDs: Set<UUID> = [],
         receiptInfo: ExtractedReceiptInfo? = nil,
         contactInfo: ExtractedContactInfo? = nil,
         trashedAt: Date? = nil
@@ -339,6 +342,7 @@ public struct ScanDocument: Codable, Hashable, Sendable, Identifiable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.pages = pages
+        self.deletedPageIDs = deletedPageIDs
         self.receiptInfo = receiptInfo
         self.contactInfo = contactInfo
         self.trashedAt = trashedAt
