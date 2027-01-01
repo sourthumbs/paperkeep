@@ -1760,7 +1760,7 @@ final class PaperkeepCoreTests: XCTestCase {
         _ = try await phoneB.recoverInterruptedWrites()
         XCTAssertTrue(FileManager.default.fileExists(atPath: retryStaging.path), "P0.3: Failed catalog write MUST retain staging journal!")
 
-        // 7. P0.5 (Round 11): Missing primary organization.json with intact lastgood mirror auto-recovers!
+        // 7. P0.5 (Round 11 + 12): Missing primary organization.json recovers valid mirror, AND fails closed on corrupt or future-schema mirror!
         let (phoneD, dirD) = try makeTempRepo()
         defer { try? FileManager.default.removeItem(at: dirD) }
         _ = try await phoneD.mutateOrganizationCatalog { cat in
@@ -1770,6 +1770,38 @@ final class PaperkeepCoreTests: XCTestCase {
         let mirrorCheck = await phoneD.loadOrganizationCatalogWithStatus()
         XCTAssertEqual(mirrorCheck.status, .recoveredFromBackup)
         XCTAssertEqual(mirrorCheck.catalog.foldersByID.values.first?.name, "Mirror Survivor")
+
+        // Missing primary + corrupt mirror MUST return `.quarantinedCorrupt` and block backup!
+        try FileManager.default.removeItem(at: phoneD.organizationURL)
+        try Data("{corrupt mirror".utf8).write(to: phoneD.organizationBackupURL)
+        do {
+            _ = try await VaultBackupEngine.createBackup(
+                repository: phoneD,
+                destinationURL: dirD.appendingPathComponent("corrupt_mirror.paperkeep"),
+                password: "Pass1234!",
+                kdfIterations: 100_000
+            )
+            XCTFail("P0.5: Missing primary + corrupt mirror must block backup!")
+        } catch {
+            // Expected fail-closed block!
+        }
+
+        // Missing primary + future-schema mirror MUST return `.unsupportedFutureSchema(99)` and block backup!
+        try? FileManager.default.removeItem(at: phoneD.organizationURL)
+        try enc.encode(OrganizationCatalog(schemaVersion: 99, revision: 1)).write(to: phoneD.organizationBackupURL)
+        let futureMirror = await phoneD.loadOrganizationCatalogWithStatus()
+        XCTAssertEqual(futureMirror.status, .unsupportedFutureSchema(99))
+        do {
+            _ = try await VaultBackupEngine.createBackup(
+                repository: phoneD,
+                destinationURL: dirD.appendingPathComponent("future_mirror.paperkeep"),
+                password: "Pass1234!",
+                kdfIterations: 100_000
+            )
+            XCTFail("P0.5: Missing primary + future-schema mirror must block backup!")
+        } catch {
+            // Expected fail-closed block!
+        }
     }
 
     private func currentPhysicalFootprintMiB() -> Double {

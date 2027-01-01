@@ -651,16 +651,29 @@ public actor DocumentRepository {
     public func loadOrganizationCatalogWithStatus() -> OrganizationLoadResult {
         let url = organizationURL
         guard fm.fileExists(atPath: url.path) else {
-            // M8.1 P0.5: If primary is missing yet a valid last-good mirror exists, recover it instead of returning empty!
-            if fm.fileExists(atPath: organizationBackupURL.path),
-               let backupData = try? Data(contentsOf: organizationBackupURL),
-               let recovered = try? decoder.decode(OrganizationCatalog.self, from: backupData),
-               recovered.schemaVersion <= OrganizationCatalog.currentSchemaVersion {
+            // M8.1 P0.5: Return `.clean` ONLY when NEITHER primary nor mirror exists!
+            // If mirror exists, recover valid mirror, preserve future schema, or quarantine corrupt mirror (fail closed!).
+            guard fm.fileExists(atPath: organizationBackupURL.path) else {
+                return OrganizationLoadResult(catalog: .empty, status: .clean)
+            }
+            do {
+                let backupData = try Data(contentsOf: organizationBackupURL)
+                let recovered = try decoder.decode(OrganizationCatalog.self, from: backupData)
+                if recovered.schemaVersion > OrganizationCatalog.currentSchemaVersion {
+                    return OrganizationLoadResult(
+                        catalog: .empty,
+                        status: .unsupportedFutureSchema(recovered.schemaVersion)
+                    )
+                }
                 let healed = OrganizationEngine.reconciled(recovered)
                 try? writeAtomic(backupData, to: url)
                 return OrganizationLoadResult(catalog: healed, status: .recoveredFromBackup)
+            } catch {
+                let stamp = Int(Date().timeIntervalSince1970)
+                let corruptCopy = rootURL.appendingPathComponent("organization.mirror.corrupt.\(stamp).json")
+                try? fm.moveItem(at: organizationBackupURL, to: corruptCopy)
+                return OrganizationLoadResult(catalog: .empty, status: .quarantinedCorrupt)
             }
-            return OrganizationLoadResult(catalog: .empty, status: .clean)
         }
         do {
             let data = try Data(contentsOf: url)
