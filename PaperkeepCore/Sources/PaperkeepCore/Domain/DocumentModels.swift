@@ -442,6 +442,9 @@ public struct ScanDocument: Codable, Hashable, Sendable, Identifiable {
     public var trashedAt: Date?
     /// Unique transaction identity of the exact Move-to-Trash operation (M9.1 P1.1), cleared on restore!
     public var trashTransactionID: UUID?
+    /// Monotonic Trash lifecycle revision incremented on every trash or restore transition (M9.2 P0.6),
+    /// binding batch-trash journal replay so an explicitly restored scan can NEVER be re-trashed!
+    public var trashLifecycleRevision: Int
 
     public init(
         id: UUID = UUID(),
@@ -454,7 +457,8 @@ public struct ScanDocument: Codable, Hashable, Sendable, Identifiable {
         receiptInfo: ExtractedReceiptInfo? = nil,
         contactInfo: ExtractedContactInfo? = nil,
         trashedAt: Date? = nil,
-        trashTransactionID: UUID? = nil
+        trashTransactionID: UUID? = nil,
+        trashLifecycleRevision: Int = 0
     ) {
         self.schemaVersion = Self.currentSchemaVersion
         self.id = id
@@ -468,10 +472,11 @@ public struct ScanDocument: Codable, Hashable, Sendable, Identifiable {
         self.contactInfo = contactInfo
         self.trashedAt = trashedAt
         self.trashTransactionID = trashTransactionID
+        self.trashLifecycleRevision = trashLifecycleRevision
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, id, title, kind, createdAt, updatedAt, pages, deletedPageIDs, receiptInfo, contactInfo, trashedAt, trashTransactionID
+        case schemaVersion, id, title, kind, createdAt, updatedAt, pages, deletedPageIDs, receiptInfo, contactInfo, trashedAt, trashTransactionID, trashLifecycleRevision
     }
 
     public init(from decoder: Decoder) throws {
@@ -488,6 +493,7 @@ public struct ScanDocument: Codable, Hashable, Sendable, Identifiable {
         self.contactInfo = try c.decodeIfPresent(ExtractedContactInfo.self, forKey: .contactInfo)
         self.trashedAt = try c.decodeIfPresent(Date.self, forKey: .trashedAt)
         self.trashTransactionID = try c.decodeIfPresent(UUID.self, forKey: .trashTransactionID)
+        self.trashLifecycleRevision = try c.decodeIfPresent(Int.self, forKey: .trashLifecycleRevision) ?? 0
     }
 
     public var isTrashed: Bool {

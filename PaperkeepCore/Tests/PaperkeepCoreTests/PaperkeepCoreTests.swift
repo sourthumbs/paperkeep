@@ -1998,6 +1998,208 @@ final class PaperkeepCoreTests: XCTestCase {
         XCTAssertEqual(pdfRes.pageCount, 1)
     }
 
+    // MARK: - 17. M9.2 Red Team Gate: Persistent Vault Identity, Frozen Trash Tx, and Strict Batch Journal
+
+    func testAuthorizedResetFailureBlocksNewWrites() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("PaperkeepM92AuthFail-\(UUID().uuidString)")
+        let vaultDir = tmpDir.appendingPathComponent("Vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let repo = try DocumentRepository(rootURL: vaultDir)
+        let doc = try await repo.createDocument(title: "Before Failed Reset")
+        let jpeg = try renderSyntheticDocumentJPEG(labels: [("Vault V1", CGPoint(x: 0.12, y: 0.80), 46)])
+        _ = try await repo.appendCapturedPage(to: doc.id, originalData: jpeg)
+        let v1Gen = await repo.libraryGeneration
+
+        // Inject failure right after `.authorized` marker is persisted and BEFORE moving rootURL
+        await repo.setDebugFailBeforeResetMoveOnce(true)
+        do {
+            _ = try await repo.resetAllLocalData()
+            XCTFail("Expected simulated move failure during authorized reset!")
+        } catch let err as RepositoryError {
+            if case .ioFailure = err { /* expected */ } else { XCTFail("Unexpected error: \(err)") }
+        }
+
+        let needsRecovery = await repo.pendingResetRecoveryRequired
+        XCTAssertTrue(needsRecovery, "P0.2: Repository must remain locked in recovery-required state after incomplete reset!")
+
+        // Attempting ANY new scan or catalog write into the doomed vault MUST be blocked!
+        do {
+            _ = try await repo.createDocument(title: "Sneaky New Scan")
+            XCTFail("P0.2: New scan must be blocked while authorized reset is pending!")
+        } catch let err as RepositoryError {
+            if case .blockedByActiveOperation = err { /* expected */ } else { XCTFail("Unexpected error: \(err)") }
+        }
+        do {
+            _ = try await repo.mutateOrganizationCatalog { cat in
+                _ = try OrganizationEngine.createFolder(name: "Sneaky Folder", in: &cat)
+            }
+            XCTFail("P0.2: Organization write must be blocked while authorized reset is pending!")
+        } catch let err as RepositoryError {
+            if case .blockedByActiveOperation = err { /* expected */ } else { XCTFail("Unexpected error: \(err)") }
+        }
+
+        // Even after relaunch (fresh DocumentRepository instance), writes stay blocked until recovery runs!
+        let rebooted = try DocumentRepository(rootURL: vaultDir)
+        let rebootedNeedsRecovery = await rebooted.pendingResetRecoveryRequired
+        XCTAssertTrue(rebootedNeedsRecovery)
+        do {
+            _ = try await rebooted.createDocument(title: "Pre-Recovery Write")
+            XCTFail("P0.2: Rebooted repo must block writes until pending authorized reset completes!")
+        } catch let err as RepositoryError {
+            if case .blockedByActiveOperation = err { /* expected */ } else { XCTFail("Unexpected error: \(err)") }
+        }
+
+        // Startup recovery completes the authorized reset cleanly and mints a NEW persistent vault identity!
+        let report = try await rebooted.recoverInterruptedWrites()
+        XCTAssertTrue(report.completedPendingReset)
+        let v2Gen = await rebooted.libraryGeneration
+        XCTAssertNotEqual(v1Gen, v2Gen)
+        let remaining = try await rebooted.listDocuments(includeTrashed: true)
+        XCTAssertTrue(remaining.isEmpty)
+
+        // New scans now succeed cleanly in the freshly reset vault!
+        let fresh = try await rebooted.createDocument(title: "Post-Recovery Scan")
+        XCTAssertEqual(fresh.title, "Post-Recovery Scan")
+    }
+
+    func testAuthorizedMarkerCannotDeleteDifferentVaultIdentity() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("PaperkeepM92DiffVault-\(UUID().uuidString)")
+        let vaultDir = tmpDir.appendingPathComponent("Vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let repo = try DocumentRepository(rootURL: vaultDir)
+        let doc = try await repo.createDocument(title: "Belongs To Newer Vault")
+        let keepJPEG = try renderSyntheticDocumentJPEG(labels: [("Keep Me", CGPoint(x: 0.12, y: 0.80), 46)])
+        _ = try await repo.appendCapturedPage(to: doc.id, originalData: keepJPEG)
+        let realVaultID = await repo.libraryGeneration
+
+        // Plant a stale `.authorized` reset marker referencing a DIFFERENT old vault identity!
+        let staleOtherVaultID = UUID()
+        XCTAssertNotEqual(staleOtherVaultID, realVaultID)
+        let mismatchedMarker = ResetPendingMarker(
+            resetID: UUID(),
+            oldGeneration: staleOtherVaultID,
+            pendingVaultPath: tmpDir.appendingPathComponent(".old-pending-\(UUID().uuidString)").path,
+            phase: .authorized
+        )
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        try enc.encode(mismatchedMarker).write(to: repo.resetMarkerURL)
+
+        // Reopen and run startup recovery -> MUST NOT delete or move the newer vault!
+        let rebooted = try DocumentRepository(rootURL: vaultDir)
+        let report = try await rebooted.recoverInterruptedWrites()
+        XCTAssertFalse(report.completedPendingReset, "P0.2: Mismatched authorized marker must NOT execute reset on a different vault!")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rebooted.resetMarkerURL.path))
+        let survived = try await rebooted.listDocuments(includeTrashed: false)
+        XCTAssertEqual(survived.map(\.id), [doc.id], "P0.2: Scans in the newer vault MUST survive a mismatched authorized marker!")
+        let survivedGen = await rebooted.libraryGeneration
+        XCTAssertEqual(survivedGen, realVaultID)
+    }
+
+    func testEmptyTrashAndLegacyTargetsRejectRestoredAndRetrashedTransactions() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("PaperkeepM92FrozenTx-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let repo = try DocumentRepository(rootURL: tmpDir)
+        let docA = try await repo.createDocument(title: "Scan A")
+        let docB = try await repo.createDocument(title: "Legacy Scan B")
+
+        // 1. Trash A under T1 -> freeze confirmation target T1 -> restore A -> re-trash A under T2!
+        let trashedA_T1 = try await repo.moveDocumentToTrash(id: docA.id)
+        let frozenT1 = FrozenTrashTarget(document: trashedA_T1)
+        XCTAssertNotNil(frozenT1.expectedTrashTransactionID)
+
+        _ = try await repo.restoreDocumentFromTrash(id: docA.id)
+        let trashedA_T2 = try await repo.moveDocumentToTrash(id: docA.id)
+        XCTAssertNotEqual(trashedA_T1.trashTransactionID, trashedA_T2.trashTransactionID)
+
+        // Executing the older T1 confirmation MUST skip A!
+        let staleRes = try await repo.permanentlyDeleteTrashedDocuments(targets: [frozenT1])
+        XCTAssertTrue(staleRes.deletedDocumentIDs.isEmpty)
+        XCTAssertEqual(staleRes.skippedStaleTransactionIDs, [docA.id])
+        let stillExistsA = try await repo.loadDocument(id: docA.id)
+        XCTAssertTrue(stillExistsA.isTrashed, "P0.5: Restored-and-retrashed scan must NOT be deleted by an older confirmation!")
+
+        // 2. Legacy pre-M9 trashed doc (trashTransactionID == nil) restored and re-trashed under M9 is also protected!
+        var legacyDoc = try await repo.loadDocument(id: docB.id)
+        legacyDoc.trashedAt = Date().addingTimeInterval(-3600)
+        legacyDoc.trashTransactionID = nil
+        try await repo.saveManifest(legacyDoc)
+        let frozenLegacy = FrozenTrashTarget(document: legacyDoc)
+
+        _ = try await repo.restoreDocumentFromTrash(id: docB.id)
+        _ = try await repo.moveDocumentToTrash(id: docB.id)
+
+        let legacyRes = try await repo.permanentlyDeleteTrashedDocuments(targets: [frozenLegacy])
+        XCTAssertTrue(legacyRes.deletedDocumentIDs.isEmpty)
+        XCTAssertEqual(legacyRes.skippedStaleTransactionIDs, [docB.id])
+        let stillExistsB = try await repo.loadDocument(id: docB.id)
+        XCTAssertTrue(stillExistsB.isTrashed)
+    }
+
+    func testFailedJournalRewriteThenManualRestoreSurvivesRestart() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("PaperkeepM92Journal-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let repo = try DocumentRepository(rootURL: tmpDir)
+        let docA = try await repo.createDocument(title: "Scan A")
+        let docB = try await repo.createDocument(title: "Scan B")
+        let docC = try await repo.createDocument(title: "Scan C")
+
+        // 1. Partial batch [A, B]: A succeeds, B fails manifest write, AND narrowing journal rewrite fails!
+        await repo.setDebugFailBatchTrashManifestDocIDOnce(docB.id)
+        await repo.setDebugFailBatchTrashJournalRewriteOnce(true)
+        let batchRes = try await repo.moveDocumentsToTrash(ids: [docA.id, docB.id])
+        XCTAssertEqual(batchRes.affectedDocumentIDs, [docA.id])
+        XCTAssertEqual(batchRes.failedDocumentIDs, [docB.id])
+        XCTAssertTrue(batchRes.journalPersistenceFailed, "P0.6: Journal rewrite failure must be reported, not swallowed!")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: repo.batchTrashJournalURL.path), "Original journal must stay intact on disk!")
+
+        // 2. New batch CANNOT overwrite unresolved pending journal!
+        do {
+            _ = try await repo.moveDocumentsToTrash(ids: [docC.id])
+            XCTFail("P0.6: A new batch must NOT overwrite an unresolved pending journal!")
+        } catch let err as RepositoryError {
+            if case .blockedByActiveOperation = err { /* expected */ } else { XCTFail("Unexpected error: \(err)") }
+        }
+        let docCStillActive = try await repo.loadDocument(id: docC.id)
+        XCTAssertFalse(docCStillActive.isTrashed)
+
+        // 3. Manual restoration MUST throw (not falsely acknowledge!) if journal exclusion persistence fails!
+        await repo.setDebugFailBatchTrashJournalWriteOnce(true)
+        do {
+            _ = try await repo.restoreDocumentFromTrash(id: docA.id)
+            XCTFail("P0.6: Manual restore must fail when persisting journal exclusion fails!")
+        } catch let err as RepositoryError {
+            if case .ioFailure = err { /* expected */ } else { XCTFail("Unexpected error: \(err)") }
+        }
+        let docAStillTrashedAfterFailedRestore = try await repo.loadDocument(id: docA.id)
+        XCTAssertTrue(docAStillTrashedAfterFailedRestore.isTrashed)
+
+        // 4. Once storage succeeds again, manual restore excludes A from journal & restores A!
+        let restoredA = try await repo.restoreDocumentFromTrash(id: docA.id)
+        XCTAssertFalse(restoredA.isTrashed)
+        XCTAssertEqual(restoredA.trashLifecycleRevision, 2)
+
+        // 5. Simulate restart + recovery: A SURVIVES as active, B finishes trashing, C remains active, journal clears!
+        let rebooted = try DocumentRepository(rootURL: tmpDir)
+        _ = try await rebooted.recoverInterruptedWrites()
+
+        let finalA = try await rebooted.loadDocument(id: docA.id)
+        let finalB = try await rebooted.loadDocument(id: docB.id)
+        let finalC = try await rebooted.loadDocument(id: docC.id)
+        XCTAssertFalse(finalA.isTrashed, "P0.6: Manually restored Scan A MUST survive restart without being re-trashed!")
+        XCTAssertTrue(finalB.isTrashed, "Unresolved Scan B should finish trashing during recovery.")
+        XCTAssertFalse(finalC.isTrashed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rebooted.batchTrashJournalURL.path))
+    }
+
     private func currentPhysicalFootprintMiB() -> Double {
         Self.samplePhysicalFootprintMiB()
     }

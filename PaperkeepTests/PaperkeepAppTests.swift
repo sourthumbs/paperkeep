@@ -443,4 +443,130 @@ final class PaperkeepAppTests: XCTestCase {
         let exported = try await store.exportSearchablePDF(docID: fresh.id)
         XCTAssertEqual(exported.pageCount, 1)
     }
+
+    // MARK: - 7. M9.2 Red Team Gate: PDF Import After Reset, Restore During Reset, Frozen Trash Transactions
+
+    @MainActor
+    func testM92StoreImportAfterResetRestoreDuringResetAndFrozenTrashTransactions() async throws {
+        let (store, tmpDir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        await store.bootstrap()
+
+        // 1. P0.4: PDF import started BEFORE reset MUST be rejected when resuming AFTER reset!
+        let samplePDFURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paperkeep-m92-sample-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: samplePDFURL) }
+        let pdfData = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 300, height: 400)).pdfData { ctx in
+            ctx.beginPage()
+            let attrs: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 18)]
+            ("Paperkeep Vector Import" as NSString).draw(at: CGPoint(x: 24, y: 40), withAttributes: attrs)
+        }
+        try pdfData.write(to: samplePDFURL)
+        let (importedTitle, pdfPayloads) = try DocumentImporter.importFile(at: samplePDFURL)
+        XCTAssertEqual(pdfPayloads.count, 1)
+
+        let preResetSession = try await store.beginImportSession()
+        let preResetGen = preResetSession.libraryGeneration
+
+        // User runs full reset while import was preparing!
+        try await store.resetAllLocalData()
+
+        do {
+            _ = try await store.appendImportedPayloads(
+                suggestedTitle: importedTitle,
+                payloads: pdfPayloads,
+                importSession: preResetSession
+            )
+            XCTFail("P0.4: Pre-reset PDF import session MUST be rejected after reset!")
+        } catch let err as RepositoryError {
+            XCTAssertEqual(err, .staleLibraryGeneration)
+        }
+        store.endImportSession(preResetSession)
+        XCTAssertTrue(store.documents.isEmpty, "P0.4: Post-reset library must remain empty after rejected stale PDF import!")
+
+        // Direct imported-PDF thumbnail commit with stale generation MUST also be rejected!
+        do {
+            _ = try await store.repository.saveImportedPDFThumbnail(
+                docID: UUID(),
+                pageID: UUID(),
+                expectedRevision: 1,
+                expectedGeneration: preResetGen,
+                thumbnailData: Data([0xFF, 0xD8, 0xFF, 0xD9])
+            )
+            XCTFail("P0.4: Stale PDF thumbnail commit must fail with staleLibraryGeneration!")
+        } catch let err as RepositoryError {
+            XCTAssertEqual(err, .staleLibraryGeneration)
+        }
+
+        // 2. P0.5: Empty Trash AND Individual Delete Forever reject restored-and-retrashed scans!
+        let docA = try await store.createDocument(title: "Important Receipt")
+        _ = try await store.appendCapturedPage(to: docA.id, jpegData: renderTestReceiptJPEG(), autoDetectStillQuad: false)
+        _ = await store.moveDocumentsToTrash(ids: [docA.id])
+        let trashedV1 = try XCTUnwrap(store.trashedDocuments.first(where: { $0.id == docA.id }))
+        let frozenTargetT1 = FrozenTrashTarget(document: trashedV1)
+
+        // Restore and re-trash under a newer transaction T2!
+        await store.restoreFromTrash(docID: docA.id)
+        _ = await store.moveDocumentsToTrash(ids: [docA.id])
+        let trashedV2 = try XCTUnwrap(store.trashedDocuments.first(where: { $0.id == docA.id }))
+        XCTAssertNotEqual(trashedV1.trashTransactionID, trashedV2.trashTransactionID)
+
+        // Older Empty Trash confirmation MUST keep Scan A safe!
+        let emptyRes = await store.emptyTrash(frozenTargets: [frozenTargetT1])
+        XCTAssertEqual(emptyRes?.deletedDocumentIDs, [])
+        XCTAssertEqual(emptyRes?.skippedStaleTransactionIDs, [docA.id])
+        XCTAssertEqual(store.trashedDocuments.map(\.id), [docA.id])
+
+        // Older Individual Delete Forever confirmation MUST keep Scan A safe!
+        let singleRes = await store.permanentlyDeleteTrashed(target: frozenTargetT1)
+        XCTAssertEqual(singleRes?.deletedDocumentIDs, [])
+        XCTAssertEqual(singleRes?.skippedStaleTransactionIDs, [docA.id])
+        XCTAssertEqual(store.trashedDocuments.map(\.id), [docA.id])
+
+        // 3. P0.4: Restore commit AND new imports MUST be rejected during active reset AND when reset recovery is pending!
+        await store.restoreFromTrash(docID: docA.id)
+        let backup = try await store.createBackupArchive(password: nil)
+        let (storeB, tmpDirB) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tmpDirB) }
+        await storeB.bootstrap()
+        let stagedPlan = try await storeB.stageBackupRestore(from: backup.fileURL, password: nil)
+        XCTAssertEqual(stagedPlan.willAddCount, 1)
+
+        // 3a. Store-level `isResettingAllData == true` immediately rejects restore commit & new import sessions!
+        storeB.setDebugIsResettingAllDataForTesting(true)
+        do {
+            _ = try await storeB.commitBackupRestore(stagedPlan)
+            XCTFail("P0.4: commitBackupRestore MUST be rejected while isResettingAllData is true!")
+        } catch let err as RepositoryError {
+            if case .blockedByActiveOperation = err { /* expected */ } else { XCTFail("Unexpected error: \(err)") }
+        }
+        do {
+            _ = try await storeB.beginImportSession()
+            XCTFail("P0.4: beginImportSession MUST be rejected while isResettingAllData is true!")
+        } catch let err as RepositoryError {
+            if case .blockedByActiveOperation = err { /* expected */ } else { XCTFail("Unexpected error: \(err)") }
+        }
+        storeB.setDebugIsResettingAllDataForTesting(false)
+
+        // 3b. Repository-level pending `.authorized` reset marker ALSO rejects restore commit!
+        let currentGenB = await storeB.repository.libraryGeneration
+        let pendingMarker = ResetPendingMarker(
+            resetID: UUID(),
+            oldGeneration: currentGenB,
+            pendingVaultPath: tmpDirB.deletingLastPathComponent().appendingPathComponent(".resetting-block-\(UUID().uuidString)").path,
+            phase: .authorized
+        )
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        try enc.encode(pendingMarker).write(to: storeB.repository.resetMarkerURL)
+        let lockedStoreB = try PaperkeepStore(rootURL: tmpDirB)
+        do {
+            _ = try await lockedStoreB.commitBackupRestore(stagedPlan)
+            XCTFail("P0.4: Restore commit MUST be rejected while an authorized reset is pending!")
+        } catch {
+            // Expected blocked error!
+        }
+        try? FileManager.default.removeItem(at: storeB.repository.resetMarkerURL)
+        storeB.cancelBackupRestore(stagedPlan)
+    }
 }

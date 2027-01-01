@@ -4,15 +4,20 @@ import SwiftUI
 /// Settings & 30-Day Recoverable Trash Archive.
 /// Every toggle uses plain English and defaults to the safest elderly-friendly setting.
 public struct SettingsTrashView: View {
-    private struct FrozenTrashSelection: Equatable {
+    private struct FrozenActiveSelection: Equatable {
         let documentIDs: [UUID]
+    }
+
+    private struct FrozenPermanentDeleteRequest: Equatable {
+        let title: String
+        let target: FrozenTrashTarget
     }
 
     @Bindable public var store: PaperkeepStore
     @Environment(\.dismiss) private var dismiss
-    @State private var confirmPermanentDelete: ScanDocument?
-    @State private var confirmMoveAllSelection: FrozenTrashSelection?
-    @State private var confirmEmptyTrashSelection: FrozenTrashSelection?
+    @State private var confirmPermanentDelete: FrozenPermanentDeleteRequest?
+    @State private var confirmMoveAllSelection: FrozenActiveSelection?
+    @State private var confirmEmptyTrashTargets: [FrozenTrashTarget]?
     @State private var showingDeleteAllDataSheet = false
 
     public init(store: PaperkeepStore) {
@@ -93,7 +98,7 @@ public struct SettingsTrashView: View {
                         // M9.1 P0.5: Freeze the exact active document UUIDs when confirmation opens!
                         let ids = store.documents.map(\.id)
                         if !ids.isEmpty {
-                            confirmMoveAllSelection = FrozenTrashSelection(documentIDs: ids)
+                            confirmMoveAllSelection = FrozenActiveSelection(documentIDs: ids)
                         }
                     } label: {
                         HStack(spacing: 14) {
@@ -143,10 +148,10 @@ public struct SettingsTrashView: View {
                             .tint(PaperkeepTheme.forestPrimary)
 
                             Button(role: .destructive) {
-                                // M9.1 P0.5: Freeze exact trashed UUIDs so scans trashed later are never swept up!
-                                let ids = store.trashedDocuments.map(\.id)
-                                if !ids.isEmpty {
-                                    confirmEmptyTrashSelection = FrozenTrashSelection(documentIDs: ids)
+                                // M9.2 P0.5: Freeze exact (docID, trashTransactionID) targets when confirmation opens!
+                                let targets = store.trashedDocuments.map(FrozenTrashTarget.init(document:))
+                                if !targets.isEmpty {
+                                    confirmEmptyTrashTargets = targets
                                 }
                             } label: {
                                 Label("Empty Trash", systemImage: "trash.fill")
@@ -183,7 +188,11 @@ public struct SettingsTrashView: View {
                                     .tint(PaperkeepTheme.forestPrimary)
 
                                     Button(role: .destructive) {
-                                        confirmPermanentDelete = doc
+                                        // M9.2 P0.5: Bind individual Delete Forever to this exact Trash transaction!
+                                        confirmPermanentDelete = FrozenPermanentDeleteRequest(
+                                            title: doc.title,
+                                            target: FrozenTrashTarget(document: doc)
+                                        )
                                     } label: {
                                         Text("Delete Forever")
                                             .font(.subheadline.weight(.semibold))
@@ -253,21 +262,21 @@ public struct SettingsTrashView: View {
                 Text("You can restore them from Trash Archive for 30 days. Your folders and tags will stay intact.")
             }
             .alert(
-                "Empty Trash (\(confirmEmptyTrashSelection?.documentIDs.count ?? 0) Scans)?",
+                "Empty Trash (\(confirmEmptyTrashTargets?.count ?? 0) Scans)?",
                 isPresented: Binding(
-                    get: { confirmEmptyTrashSelection != nil },
-                    set: { if !$0 { confirmEmptyTrashSelection = nil } }
+                    get: { confirmEmptyTrashTargets != nil },
+                    set: { if !$0 { confirmEmptyTrashTargets = nil } }
                 )
             ) {
                 Button("Empty Trash", role: .destructive) {
-                    if let sel = confirmEmptyTrashSelection {
-                        confirmEmptyTrashSelection = nil
-                        Task { _ = await store.emptyTrash(frozenIDs: sel.documentIDs) }
+                    if let targets = confirmEmptyTrashTargets {
+                        confirmEmptyTrashTargets = nil
+                        Task { _ = await store.emptyTrash(frozenTargets: targets) }
                     }
                 }
-                Button("Cancel", role: .cancel) { confirmEmptyTrashSelection = nil }
+                Button("Cancel", role: .cancel) { confirmEmptyTrashTargets = nil }
             } message: {
-                Text("This permanently deletes only those \(confirmEmptyTrashSelection?.documentIDs.count ?? 0) scans currently in Trash from your iPhone and cannot be undone.")
+                Text("This permanently deletes only those \(confirmEmptyTrashTargets?.count ?? 0) scans currently in Trash from your iPhone and cannot be undone.")
             }
             .sheet(isPresented: $showingDeleteAllDataSheet) {
                 DeleteAllDataSheet(
@@ -286,9 +295,9 @@ public struct SettingsTrashView: View {
                 set: { if !$0 { confirmPermanentDelete = nil } }
             )) {
                 Button("Delete Forever", role: .destructive) {
-                    if let doc = confirmPermanentDelete {
-                        // M9.1 P0.5: Strictly revalidate `isTrashed == true` via permanentlyDeleteTrashed!
-                        Task { await store.permanentlyDeleteTrashed(docID: doc.id) }
+                    if let req = confirmPermanentDelete {
+                        // M9.2 P0.5: Strictly revalidate `isTrashed == true` AND exact `trashTransactionID`!
+                        Task { _ = await store.permanentlyDeleteTrashed(target: req.target) }
                     }
                     confirmPermanentDelete = nil
                 }

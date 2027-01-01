@@ -1205,6 +1205,10 @@ public struct HomeLibraryView: View {
             selectedPhotoItems = []
         }
         do {
+            // M9.2 P0.4: Capture generation-bound import session BEFORE async photo decoding!
+            let session = try await store.beginImportSession()
+            defer { store.endImportSession(session) }
+
             var payloads: [ImportedPagePayload] = []
             for item in items {
                 if let data = try await item.loadTransferable(type: Data.self) {
@@ -1216,9 +1220,12 @@ public struct HomeLibraryView: View {
             let doc = try await store.appendImportedPayloads(
                 suggestedTitle: payloads.count == 1 ? "Imported Photo" : "Imported Photos",
                 payloads: payloads,
-                folderID: activeFolder?.id
+                folderID: activeFolder?.id,
+                importSession: session
             )
             navigationPath.append(doc.id)
+        } catch RepositoryError.staleLibraryGeneration {
+            // Library was reset while import was preparing; discard stale import silently.
         } catch {
             store.showBanner(error.localizedDescription)
         }
@@ -1228,6 +1235,10 @@ public struct HomeLibraryView: View {
         isImporting = true
         defer { isImporting = false }
         do {
+            // M9.2 P0.4: Capture generation-bound import session BEFORE async file acquisition/decoding!
+            let session = try await store.beginImportSession()
+            defer { store.endImportSession(session) }
+
             var allPayloads: [ImportedPagePayload] = []
             var firstTitle = "Imported Document"
             for (idx, url) in urls.enumerated() {
@@ -1239,9 +1250,12 @@ public struct HomeLibraryView: View {
             let doc = try await store.appendImportedPayloads(
                 suggestedTitle: firstTitle,
                 payloads: allPayloads,
-                folderID: activeFolder?.id
+                folderID: activeFolder?.id,
+                importSession: session
             )
             navigationPath.append(doc.id)
+        } catch RepositoryError.staleLibraryGeneration {
+            // Library was reset while import was preparing; discard stale import silently.
         } catch {
             store.showBanner(error.localizedDescription)
         }
