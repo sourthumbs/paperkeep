@@ -346,4 +346,101 @@ final class PaperkeepAppTests: XCTestCase {
         XCTAssertEqual(storeB.folder(for: docA.id)?.name, "Medical")
         XCTAssertEqual(storeB.tags(for: docA.id).map(\.displayName), ["Insurance"])
     }
+
+    // MARK: - 6. M9 Red Team: Multi-Select Trash, Undo, Mass Delete, Empty Trash & Full Reset
+
+    @MainActor
+    func testM9StoreMultiSelectTrashUndoMassDeleteEmptyTrashAndFullReset() async throws {
+        let (store, tmpDir) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        await store.bootstrap()
+
+        let folder = try await store.createFolder(name: "Bills")
+        let createdTag = await store.createOrFindTag(name: "Paid")
+        let tag = try XCTUnwrap(createdTag)
+        var docIDs: [UUID] = []
+        for i in 1...4 {
+            let d = try await store.createDocument(title: "Bill \(i)", folderID: folder.id)
+            _ = try await store.appendCapturedPage(to: d.id, jpegData: renderTestReceiptJPEG(), autoDetectStillQuad: false)
+            await store.toggleTag(tag.id, forDocument: d.id)
+            docIDs.append(d.id)
+        }
+        store.voiceGuidanceEnabled = true
+        store.recordConfirmedBackupSaved(date: Date())
+
+        // 1. Multi-select move 2 scans to Trash -> Undo restores both!
+        let batch = await store.moveDocumentsToTrash(ids: [docIDs[0], docIDs[1]])
+        XCTAssertEqual(batch?.affectedDocumentIDs.count, 2)
+        XCTAssertEqual(store.documents.count, 2)
+        XCTAssertEqual(store.trashedDocuments.count, 2)
+        XCTAssertTrue(store.canUndoTrashBatch)
+        await store.undoLastTrashBatch()
+        XCTAssertEqual(store.documents.count, 4)
+        XCTAssertEqual(store.trashedDocuments.count, 0)
+
+        // 2. Move All Active Scans to Trash -> Restore All returns all 4 with folders/tags intact!
+        _ = await store.moveAllActiveScansToTrash()
+        XCTAssertEqual(store.documents.count, 0)
+        XCTAssertEqual(store.trashedDocuments.count, 4)
+        let restoredCount = await store.restoreAllFromTrash()
+        XCTAssertEqual(restoredCount, 4)
+        XCTAssertEqual(store.documents.count, 4)
+        XCTAssertEqual(store.folder(for: docIDs[0])?.id, folder.id)
+
+        // 3. Move 2 to Trash -> freeze those 2 -> trash a 3rd AFTER confirmation opened -> Empty Trash deletes ONLY the frozen 2 (M9.1 P0.5)!
+        _ = await store.moveDocumentsToTrash(ids: [docIDs[0], docIDs[1]])
+        let frozenTrashIDs = [docIDs[0], docIDs[1]]
+        _ = await store.moveDocumentsToTrash(ids: [docIDs[2]])
+        let emptyRes = await store.emptyTrash(frozenIDs: frozenTrashIDs)
+        XCTAssertEqual(emptyRes?.deletedDocumentIDs.count, 2)
+        XCTAssertEqual(store.documents.count, 1)
+        XCTAssertEqual(store.trashedDocuments.map(\.id), [docIDs[2]], "P0.5: Scan trashed AFTER confirmation opened must NOT be deleted!")
+        // Individual Delete Forever rejects an active (restored) document!
+        await store.permanentlyDeleteTrashed(docID: docIDs[3])
+        XCTAssertEqual(store.documents.count, 1, "P0.5: Individual Delete Forever must reject non-trashed scan!")
+
+        // 4. Full "Delete All Data" reset wipes remaining scans, folders, tags, temp exports, and resets preferences cleanly!
+        let fakeTempExport = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PaperkeepExports", isDirectory: true)
+            .appendingPathComponent("sensitive-export.pdf")
+        try FileManager.default.createDirectory(at: fakeTempExport.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("secret".utf8).write(to: fakeTempExport)
+
+        let prevGen = store.uiResetGeneration
+        try await store.resetAllLocalData()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fakeTempExport.path), "P0.3: Temp exports must be wiped immediately on full reset!")
+        XCTAssertEqual(store.documents.count, 0)
+        XCTAssertEqual(store.trashedDocuments.count, 0)
+        XCTAssertTrue(store.organization.foldersByID.isEmpty)
+        XCTAssertTrue(store.organization.tagsByID.isEmpty)
+        XCTAssertFalse(store.voiceGuidanceEnabled)
+        XCTAssertTrue(store.autoCaptureEnabled)
+        XCTAssertNil(store.lastBackupCreatedAt)
+        XCTAssertEqual(store.uiResetGeneration, prevGen + 1)
+
+        // 5. P0.3: Simulated crash in `.finalizingAppCleanup` finishes temp & pref cleanup on next `bootstrap()`!
+        try FileManager.default.createDirectory(at: fakeTempExport.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("interrupted".utf8).write(to: fakeTempExport)
+        store.voiceGuidanceEnabled = true
+        let pendingCleanupMarker = ResetPendingMarker(
+            resetID: UUID(),
+            oldGeneration: UUID(),
+            pendingVaultPath: "/tmp/already-gone",
+            phase: .finalizingAppCleanup
+        )
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        try enc.encode(pendingCleanupMarker).write(to: store.repository.resetMarkerURL)
+        let rebootedStore = try PaperkeepStore(rootURL: tmpDir)
+        await rebootedStore.bootstrap()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fakeTempExport.path), "P0.3: Startup recovery must finish temp cleanup!")
+        XCTAssertFalse(rebootedStore.voiceGuidanceEnabled, "P0.3: Startup recovery must reset Paperkeep preferences!")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.repository.resetMarkerURL.path))
+
+        // Creating & exporting a brand-new scan right after full reset works cleanly!
+        let fresh = try await store.createDocument(title: "Fresh After Reset")
+        _ = try await store.appendCapturedPage(to: fresh.id, jpegData: renderTestReceiptJPEG(), autoDetectStillQuad: false)
+        let exported = try await store.exportSearchablePDF(docID: fresh.id)
+        XCTAssertEqual(exported.pageCount, 1)
+    }
 }

@@ -40,10 +40,14 @@ public final class PaperkeepStore {
     public private(set) var isLoaded: Bool = false
     public private(set) var processingPageIDs: Set<UUID> = []
     public private(set) var isExporting: Bool = false
+    public private(set) var isCreatingBackup: Bool = false
     public private(set) var isCommittingRestore: Bool = false
+    public private(set) var isResettingAllData: Bool = false
+    public private(set) var uiResetGeneration: Int = 0
     public private(set) var exportProgress: Double = 0
     public private(set) var bannerMessage: String?
     public private(set) var bannerUndoOrganizationAction: Bool = false
+    public private(set) var bannerUndoTrashAction: Bool = false
     public private(set) var errorMessage: String?
     public var pendingIncomingBackupSession: IncomingBackupSession?
     public private(set) var lastBackupCreatedAt: Date?
@@ -62,7 +66,11 @@ public final class PaperkeepStore {
     public let repository: DocumentRepository
     private var undoStacks: [UUID: [DocumentUndoEntry]] = [:]
     private var organizationUndoStack: [OrganizationUndoEntry] = []
-    private var processingQueue: [(docID: UUID, pageID: UUID, autoDetectQuad: Bool)] = []
+    private var trashUndoStack: [TrashUndoRecord] = []
+    private var processingQueue: [(docID: UUID, pageID: UUID, autoDetectQuad: Bool, generation: UUID)] = []
+    private var processingLoopTask: Task<Void, Never>?
+    private var activeProcessingLoopID: UUID?
+    private var delayedIncomingURLTask: Task<Void, Never>?
     private var isProcessingLoopActive = false
 
     private static let autoCaptureKey = "paperkeep.pref.autoCapture"
@@ -97,9 +105,14 @@ public final class PaperkeepStore {
     }
 
     public func bootstrap() async {
-        Self.cleanupStaleTempExports()
         do {
-            let report = try await repository.recoverInterruptedWrites()
+            let report = try await repository.recoverInterruptedWrites(clearResetMarkerAfterVaultRecovery: false)
+            if report.completedPendingReset {
+                // M9.1 P0.3: Finish app-level temp & preference cleanup before removing the durable reset marker!
+                try await finalizeAppLevelResetCleanupAndClearMarker()
+            } else {
+                Self.cleanupStaleTempExports()
+            }
             // Clean up any abandoned 0-page empty drafts left behind if app was killed mid-camera
             let allActive = try await repository.listDocuments(includeTrashed: false)
             for doc in allActive where doc.pages.isEmpty {
@@ -107,7 +120,9 @@ public final class PaperkeepStore {
             }
             try await reloadLists()
             isLoaded = true
-            if report.salvagedPageCount > 0 {
+            if report.completedPendingReset {
+                showBanner("Finished resetting Paperkeep cleanly.")
+            } else if report.salvagedPageCount > 0 {
                 showBanner("Recovered \(report.salvagedPageCount) interrupted page(s) safely.")
             }
         } catch {
@@ -180,6 +195,7 @@ public final class PaperkeepStore {
         isCardBackSide: Bool = false,
         looksLikeCard: Bool = false
     ) async throws -> (ScanDocument, ScannedPage) {
+        let gen = await repository.libraryGeneration
         let (docAfterAppend, page) = try await repository.appendCapturedPage(
             to: docID,
             originalData: jpegData,
@@ -193,8 +209,8 @@ public final class PaperkeepStore {
             if doc.title.hasPrefix("Scan ") || doc.title.hasPrefix("Document ") {
                 doc.title = Self.defaultTitle(for: .cardDualSided)
             }
+            try await repository.updateExistingDocument(doc, expectedGeneration: gen)
         }
-        try await repository.saveManifest(doc)
         try await reloadLists()
 
         enqueueProcessing(docID: doc.id, pageID: page.id, autoDetectQuad: autoDetectStillQuad)
@@ -285,11 +301,12 @@ public final class PaperkeepStore {
     public func renameDocument(docID: UUID, newTitle: String) async {
         let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, var doc = document(id: docID) else { return }
+        let gen = await repository.libraryGeneration
         pushUndo(doc: doc, label: "Rename")
         doc.title = trimmed
         doc.updatedAt = Date()
         do {
-            try await repository.saveManifest(doc)
+            try await repository.updateExistingDocument(doc, expectedGeneration: gen)
             try await reloadLists()
         } catch {
             errorMessage = error.localizedDescription
@@ -298,6 +315,7 @@ public final class PaperkeepStore {
 
     public func rotatePage(docID: UUID, pageID: UUID, clockwise: Bool = true) async {
         guard var doc = document(id: docID) else { return }
+        let gen = await repository.libraryGeneration
         pushUndo(doc: doc, label: "Rotate Page")
         let turns = clockwise ? 1 : 3
         var changed = false
@@ -308,7 +326,7 @@ public final class PaperkeepStore {
         }
         guard changed else { return }
         do {
-            try await repository.saveManifest(doc)
+            try await repository.updateExistingDocument(doc, expectedGeneration: gen)
             try await reloadLists()
             enqueueProcessing(docID: docID, pageID: pageID)
         } catch {
@@ -318,10 +336,11 @@ public final class PaperkeepStore {
 
     public func updateEnhancement(docID: UUID, pageID: UUID, preset: EnhancementPreset) async {
         guard var doc = document(id: docID) else { return }
+        let gen = await repository.libraryGeneration
         pushUndo(doc: doc, label: "Look Change")
         guard DocumentMutationEngine.updateEnhancement(in: &doc, pageID: pageID, preset: preset) else { return }
         do {
-            try await repository.saveManifest(doc)
+            try await repository.updateExistingDocument(doc, expectedGeneration: gen)
             try await reloadLists()
             enqueueProcessing(docID: docID, pageID: pageID)
         } catch {
@@ -331,10 +350,11 @@ public final class PaperkeepStore {
 
     public func updateAdjustments(docID: UUID, pageID: UUID, adjustments: PageAdjustments) async {
         guard var doc = document(id: docID) else { return }
+        let gen = await repository.libraryGeneration
         pushUndo(doc: doc, label: "Photo Adjustments")
         guard DocumentMutationEngine.updateAdjustments(in: &doc, pageID: pageID, adjustments: adjustments) else { return }
         do {
-            try await repository.saveManifest(doc)
+            try await repository.updateExistingDocument(doc, expectedGeneration: gen)
             try await reloadLists()
             enqueueProcessing(docID: docID, pageID: pageID)
             showBanner(adjustments.isNeutral ? "Reset adjustments." : "Saved photo adjustments.")
@@ -375,10 +395,11 @@ public final class PaperkeepStore {
 
     public func updateCrop(docID: UUID, pageID: UUID, quad: NormalizedQuad) async {
         guard var doc = document(id: docID) else { return }
+        let gen = await repository.libraryGeneration
         pushUndo(doc: doc, label: "Crop")
         guard DocumentMutationEngine.updateCrop(in: &doc, pageID: pageID, cropQuad: quad) else { return }
         do {
-            try await repository.saveManifest(doc)
+            try await repository.updateExistingDocument(doc, expectedGeneration: gen)
             try await reloadLists()
             enqueueProcessing(docID: docID, pageID: pageID)
         } catch {
@@ -389,11 +410,12 @@ public final class PaperkeepStore {
     public func movePage(docID: UUID, fromIndex: Int, toIndex: Int) async {
         guard var doc = document(id: docID),
               doc.pages.indices.contains(fromIndex) else { return }
+        let gen = await repository.libraryGeneration
         let pageID = doc.pages[fromIndex].id
         pushUndo(doc: doc, label: "Reorder Pages")
         guard DocumentMutationEngine.movePage(in: &doc, pageID: pageID, toIndex: toIndex) else { return }
         do {
-            try await repository.saveManifest(doc)
+            try await repository.updateExistingDocument(doc, expectedGeneration: gen)
             try await reloadLists()
         } catch {
             errorMessage = error.localizedDescription
@@ -437,6 +459,7 @@ public final class PaperkeepStore {
         let origURL = repository.originalFileURL(docID: docID, page: page)
         let cropQuad = page.edits.cropQuad
         let enhancement = page.edits.enhancement
+        let gen = await repository.libraryGeneration
         do {
             let splitResult = try await Task.detached(priority: .userInitiated) {
                 try ImageProcessingEngine.splitBookSpreadPage(
@@ -445,6 +468,7 @@ public final class PaperkeepStore {
                     enhancement: enhancement
                 )
             }.value
+            guard await repository.libraryGeneration == gen else { return }
 
             pushUndo(doc: doc, label: "Split Book Pages")
             var updated = try await repository.retakePage(docID: docID, pageID: pageID, newOriginalData: splitResult.left.jpegData)
@@ -457,7 +481,7 @@ public final class PaperkeepStore {
             updated = withRight
             // Move the right page right next to the left page!
             _ = DocumentMutationEngine.movePage(in: &updated, pageID: rightPage.id, toIndex: pageIndex + 1)
-            try await repository.saveManifest(updated)
+            try await repository.updateExistingDocument(updated, expectedGeneration: gen)
             try await reloadLists()
             enqueueProcessing(docID: docID, pageID: pageID)
             enqueueProcessing(docID: docID, pageID: rightPage.id)
@@ -475,6 +499,7 @@ public final class PaperkeepStore {
         expectedProcessingRevision: Int? = nil
     ) async -> Bool {
         guard var doc = document(id: docID) else { return false }
+        let gen = await repository.libraryGeneration
         let before = doc
         guard DocumentMutationEngine.addSignature(
             in: &doc,
@@ -487,7 +512,7 @@ public final class PaperkeepStore {
         }
         pushUndo(doc: before, label: "Add Signature")
         do {
-            try await repository.saveManifest(doc)
+            try await repository.updateExistingDocument(doc, expectedGeneration: gen)
             try await reloadLists()
             showBanner("Signature placed.")
             return true
@@ -507,6 +532,7 @@ public final class PaperkeepStore {
         expectedProcessingRevision: Int? = nil
     ) async -> Bool {
         guard var doc = document(id: docID) else { return false }
+        let gen = await repository.libraryGeneration
         let before = doc
         guard DocumentMutationEngine.updateSignature(
             in: &doc,
@@ -521,7 +547,7 @@ public final class PaperkeepStore {
         }
         pushUndo(doc: before, label: "Move Signature")
         do {
-            try await repository.saveManifest(doc)
+            try await repository.updateExistingDocument(doc, expectedGeneration: gen)
             try await reloadLists()
             showBanner("Signature saved.")
             return true
@@ -539,6 +565,7 @@ public final class PaperkeepStore {
         expectedProcessingRevision: Int? = nil
     ) async -> Bool {
         guard var doc = document(id: docID) else { return false }
+        let gen = await repository.libraryGeneration
         let before = doc
         guard DocumentMutationEngine.removeSignature(
             in: &doc,
@@ -550,7 +577,7 @@ public final class PaperkeepStore {
         }
         pushUndo(doc: before, label: "Remove Signature")
         do {
-            try await repository.saveManifest(doc)
+            try await repository.updateExistingDocument(doc, expectedGeneration: gen)
             try await reloadLists()
             showBanner("Signature removed. Tap Undo to bring it back.")
             return true
@@ -563,11 +590,12 @@ public final class PaperkeepStore {
     public func clearSignatures(docID: UUID, pageID: UUID) async {
         guard var doc = document(id: docID),
               let idx = doc.pages.firstIndex(where: { $0.id == pageID }) else { return }
+        let gen = await repository.libraryGeneration
         pushUndo(doc: doc, label: "Remove Signature")
         doc.pages[idx].edits.signatures.removeAll()
         doc.updatedAt = Date()
         do {
-            try await repository.saveManifest(doc)
+            try await repository.updateExistingDocument(doc, expectedGeneration: gen)
             try await reloadLists()
         } catch {
             errorMessage = error.localizedDescription
@@ -818,13 +846,64 @@ public final class PaperkeepStore {
         }
     }
 
-    // MARK: - 30-Day Trash Archive (No Accidental Permanent Deletion!)
+    // MARK: - 30-Day Trash Archive, Bulk Delete & Full Local Reset (M9)
+
+    public var canUndoTrashBatch: Bool {
+        !trashUndoStack.isEmpty
+    }
 
     public func moveToTrash(docID: UUID) async {
+        _ = await moveDocumentsToTrash(ids: [docID])
+    }
+
+    /// Move one or many scans to the 30-day Trash Archive in a single journaled batch with one-tap Undo!
+    @discardableResult
+    public func moveDocumentsToTrash(ids: [UUID]) async -> TrashBatchResult? {
+        guard !ids.isEmpty else { return nil }
         do {
-            _ = try await repository.moveDocumentToTrash(id: docID)
+            let result = try await repository.moveDocumentsToTrash(ids: ids)
+            if let undoRec = result.undoRecord {
+                trashUndoStack.append(undoRec)
+                if trashUndoStack.count > 10 { trashUndoStack.removeFirst() }
+            }
             try await reloadLists()
-            showBanner("Moved to Trash. Kept safely for 30 days.")
+            let count = result.affectedDocumentIDs.count
+            let failedCount = result.failedDocumentIDs.count
+            if count > 0 && failedCount > 0 {
+                showBanner("Moved \(count) scan\(count == 1 ? "" : "s") to Trash. \(failedCount) could not be moved.", withTrashUndo: true)
+            } else if count == 1 {
+                showBanner("Moved to Trash. Kept safely for 30 days.", withTrashUndo: true)
+            } else if count > 1 {
+                showBanner("Moved \(count) scans to Trash. Kept safely for 30 days.", withTrashUndo: true)
+            } else if failedCount > 0 {
+                errorMessage = "Could not move \(failedCount) scan\(failedCount == 1 ? "" : "s") to Trash. Please try again."
+            }
+            return result
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Move every active scan in the library into 30-day recoverable Trash (preserving folders, tags & existing Trash clocks).
+    @discardableResult
+    public func moveAllActiveScansToTrash(frozenIDs: [UUID]? = nil) async -> TrashBatchResult? {
+        let ids = frozenIDs ?? documents.map(\.id)
+        return await moveDocumentsToTrash(ids: ids)
+    }
+
+    public func undoLastTrashBatch() async {
+        guard let record = trashUndoStack.popLast() else { return }
+        do {
+            let restored = try await repository.undoTrashBatch(record)
+            try await reloadLists()
+            if restored.count == 1 {
+                showBanner("Restored 1 scan from Trash.")
+            } else if restored.count > 1 {
+                showBanner("Restored \(restored.count) scans from Trash.")
+            } else {
+                showBanner("Those scans were already restored or updated.")
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -840,13 +919,173 @@ public final class PaperkeepStore {
         }
     }
 
-    public func permanentlyDelete(docID: UUID) async {
+    @discardableResult
+    public func restoreAllFromTrash() async -> Int {
+        let ids = trashedDocuments.map(\.id)
+        guard !ids.isEmpty else { return 0 }
         do {
-            try await repository.permanentlyDeleteDocument(id: docID)
+            let restored = try await repository.restoreDocumentsFromTrash(ids: ids)
             try await reloadLists()
-            showBanner("Permanently removed.")
+            let n = restored.count
+            showBanner(n == 1 ? "Restored 1 scan from Trash." : "Restored \(n) scans from Trash.")
+            return n
         } catch {
             errorMessage = error.localizedDescription
+            return 0
+        }
+    }
+
+    /// Permanently delete a single abandoned empty camera draft (internal cleanup).
+    public func permanentlyDelete(docID: UUID) async {
+        do {
+            let outcome = try await repository.permanentlyDeleteDocumentWithOutcome(id: docID)
+            try await reloadLists()
+            switch outcome {
+            case .deleted:
+                showBanner("Permanently removed.")
+            case .blockedByActiveOperation:
+                showBanner("That scan is currently being exported or backed up. Try again in a moment.")
+            case .notFound:
+                break
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Permanently delete a single scan ONLY if it is still in Trash (M9.1 P0.5)!
+    public func permanentlyDeleteTrashed(docID: UUID) async {
+        _ = await emptyTrash(frozenIDs: [docID])
+    }
+
+    /// Empty Trash permanently for an explicit frozen set of trashed UUIDs (M9.1 P0.1 + P0.5 + P1.4):
+    /// strictly revalidates `isTrashed == true` per document, never deletes active/restored scans or leased scans,
+    /// and reports exact deleted, blocked, or failed counts!
+    @discardableResult
+    public func emptyTrash(frozenIDs: [UUID]? = nil) async -> PermanentDeleteBatchResult? {
+        let ids = frozenIDs ?? trashedDocuments.map(\.id)
+        guard !ids.isEmpty else { return nil }
+        do {
+            let res = try await repository.permanentlyDeleteTrashedDocuments(ids: ids)
+            try await reloadLists()
+            let deletedCount = res.deletedDocumentIDs.count
+            let blockedCount = res.blockedDocumentIDs.count
+            let failedCount = res.failedDocumentIDs.count
+            if failedCount > 0 || blockedCount > 0 {
+                var parts: [String] = []
+                if deletedCount > 0 { parts.append("\(deletedCount) deleted") }
+                if blockedCount > 0 { parts.append("\(blockedCount) busy in an active export") }
+                if failedCount > 0 { parts.append("\(failedCount) could not be deleted") }
+                showBanner(parts.joined(separator: " · ") + ".")
+            } else if deletedCount > 0 {
+                showBanner(deletedCount == 1 ? "Permanently deleted 1 scan from Trash." : "Permanently deleted \(deletedCount) scans from Trash.")
+            }
+            return res
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func inspectResetInventory() async -> ResetInventory {
+        await repository.inspectResetInventory()
+    }
+
+    /// Returns a plain-English reason if an active export, backup, restore, or lease currently blocks full reset.
+    public func activeResetBlockerDescription() async -> String? {
+        if isCommittingRestore {
+            return "Paperkeep is finishing a backup restore. Please wait until it finishes before deleting your data."
+        }
+        if isCreatingBackup {
+            return "Paperkeep is finishing a backup. Please wait until it finishes before deleting your data."
+        }
+        if isExporting {
+            return "Paperkeep is finishing a document export. Please wait until it finishes before deleting your data."
+        }
+        if await repository.hasActiveLeases {
+            return "Paperkeep is finishing an export or backup. Please wait until it finishes before deleting your data."
+        }
+        return nil
+    }
+
+    /// Full local app reset (M9.1 P0.2 + P0.3 + P0.4 + P1.3):
+    /// - Acquires `isResettingAllData = true` BEFORE checking blockers so no new export/backup/restore can race in!
+    /// - Cancels and AWAITS in-flight background processing loop termination.
+    /// - Runs phased crash-recoverable vault wipe, purges all owned temp/Inbox dirs (propagating errors!),
+    ///   clears Paperkeep UserDefaults, and clears the durable reset marker ONLY AFTER every phase succeeds!
+    public func resetAllLocalData() async throws {
+        guard !isResettingAllData else { return }
+        isResettingAllData = true
+        defer { isResettingAllData = false }
+
+        if let blocker = await activeResetBlockerDescription() {
+            throw RepositoryError.blockedByActiveOperation(blocker)
+        }
+
+        // 1. Cancel and AWAIT in-flight background processing & delayed incoming URL tasks (M9.1 P0.4)
+        processingQueue.removeAll()
+        processingPageIDs.removeAll()
+        let oldLoop = processingLoopTask
+        oldLoop?.cancel()
+        await oldLoop?.value
+        processingLoopTask = nil
+        activeProcessingLoopID = nil
+        isProcessingLoopActive = false
+        delayedIncomingURLTask?.cancel()
+        delayedIncomingURLTask = nil
+        pendingIncomingBackupSession = nil
+
+        // 2. Phased vault wipe (leaves marker in `.finalizingAppCleanup` until step 3 succeeds!)
+        _ = try await repository.resetAllLocalData(completeMarkerImmediately: false)
+
+        // 3. Purge all owned temp/Inbox directories, clear Paperkeep preferences, and durably remove reset marker!
+        try await finalizeAppLevelResetCleanupAndClearMarker()
+
+        // 4. Clear all in-memory Undo stacks, lists, and bump root UI generation!
+        undoStacks.removeAll()
+        organizationUndoStack.removeAll()
+        trashUndoStack.removeAll()
+        documents = []
+        trashedDocuments = []
+        organization = .empty
+        bannerMessage = nil
+        bannerUndoOrganizationAction = false
+        bannerUndoTrashAction = false
+        errorMessage = nil
+        uiResetGeneration += 1
+        showBanner("Paperkeep has been reset.")
+    }
+
+    private func finalizeAppLevelResetCleanupAndClearMarker() async throws {
+        // Propagate removal errors so the durable reset marker stays intact for retry if cleanup fails (M9.1 P0.3)!
+        try Self.purgeAllOwnedTempDirectoriesStrict()
+
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: Self.autoCaptureKey)
+        defaults.removeObject(forKey: Self.voiceGuidanceKey)
+        defaults.removeObject(forKey: Self.swipeDeleteKey)
+        defaults.removeObject(forKey: Self.lastBackupKey)
+        self.autoCaptureEnabled = true
+        self.voiceGuidanceEnabled = false
+        self.swipeToDeleteEnabled = false
+        self.lastBackupCreatedAt = nil
+
+        try await repository.markResetCompleted()
+    }
+
+    private static func purgeAllOwnedTempDirectoriesStrict() throws {
+        let fm = FileManager.default
+        for folderName in ["PaperkeepExports", "PaperkeepIncomingBackups"] {
+            let dir = fm.temporaryDirectory.appendingPathComponent(folderName, isDirectory: true)
+            if fm.fileExists(atPath: dir.path) {
+                try fm.removeItem(at: dir)
+            }
+        }
+        if let docsDir = try? fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false) {
+            let inbox = docsDir.appendingPathComponent("Inbox", isDirectory: true)
+            if fm.fileExists(atPath: inbox.path) {
+                try fm.removeItem(at: inbox)
+            }
         }
     }
 
@@ -924,6 +1163,9 @@ public final class PaperkeepStore {
         password: String?,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> BackupExportSummary {
+        isCreatingBackup = true
+        defer { isCreatingBackup = false }
+
         var exportRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("PaperkeepExports", isDirectory: true)
         try? FileManager.default.createDirectory(at: exportRoot, withIntermediateDirectories: true)
@@ -1057,12 +1299,15 @@ public final class PaperkeepStore {
     }
 
     public func handleIncomingBackupURL(_ url: URL) {
+        guard !isResettingAllData else { return }
         guard isLoaded else {
-            // Delay until startup recovery completes (M8.1 P1.9)
-            Task { @MainActor [weak self] in
-                while self?.isLoaded == false {
+            // Delay until startup recovery completes (M8.1 P1.9), cancellable by reset!
+            delayedIncomingURLTask?.cancel()
+            delayedIncomingURLTask = Task { @MainActor [weak self] in
+                while let self, !self.isLoaded, !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(100))
                 }
+                guard !Task.isCancelled else { return }
                 self?.handleIncomingBackupURL(url)
             }
             return
@@ -1104,15 +1349,21 @@ public final class PaperkeepStore {
         return nil
     }
 
-    public func showBanner(_ text: String, withOrganizationUndo: Bool = false) {
+    public func showBanner(
+        _ text: String,
+        withOrganizationUndo: Bool = false,
+        withTrashUndo: Bool = false
+    ) {
         bannerMessage = text
         bannerUndoOrganizationAction = withOrganizationUndo
-        let duration: Double = withOrganizationUndo ? 6.0 : 3.5
+        bannerUndoTrashAction = withTrashUndo
+        let duration: Double = (withOrganizationUndo || withTrashUndo) ? 6.5 : 3.5
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(duration))
             if self?.bannerMessage == text {
                 self?.bannerMessage = nil
                 self?.bannerUndoOrganizationAction = false
+                self?.bannerUndoTrashAction = false
             }
         }
     }
@@ -1124,27 +1375,57 @@ public final class PaperkeepStore {
     // MARK: - Bounded Serial Background Processing + On-Device Vision OCR
 
     private func enqueueProcessing(docID: UUID, pageID: UUID, autoDetectQuad: Bool = false) {
-        if !processingQueue.contains(where: { $0.docID == docID && $0.pageID == pageID }) {
-            processingQueue.append((docID, pageID, autoDetectQuad))
-        }
+        guard !isResettingAllData else { return }
+        // Insert synchronously BEFORE spawning async task so callers & UI immediately see active processing!
         processingPageIDs.insert(pageID)
-        guard !isProcessingLoopActive else { return }
-        isProcessingLoopActive = true
         Task { @MainActor [weak self] in
-            await self?.drainProcessingQueue()
+            guard let self, !self.isResettingAllData else {
+                self?.processingPageIDs.remove(pageID)
+                return
+            }
+            let gen = await self.repository.libraryGeneration
+            if !self.processingQueue.contains(where: { $0.docID == docID && $0.pageID == pageID }) {
+                self.processingQueue.append((docID, pageID, autoDetectQuad, gen))
+            }
+            guard !self.isProcessingLoopActive else { return }
+            let loopID = UUID()
+            self.activeProcessingLoopID = loopID
+            self.isProcessingLoopActive = true
+            self.processingLoopTask = Task { @MainActor [weak self] in
+                await self?.drainProcessingQueue(loopID: loopID)
+            }
         }
     }
 
-    private func drainProcessingQueue() async {
-        defer { isProcessingLoopActive = false }
-        while !processingQueue.isEmpty {
+    private func drainProcessingQueue(loopID: UUID) async {
+        defer {
+            // M9.1 P0.4: Only clear active loop handle if this exact loopID is still the active one!
+            if activeProcessingLoopID == loopID {
+                isProcessingLoopActive = false
+                processingLoopTask = nil
+                activeProcessingLoopID = nil
+            }
+        }
+        while !processingQueue.isEmpty && !Task.isCancelled && !isResettingAllData && activeProcessingLoopID == loopID {
             let job = processingQueue.removeFirst()
-            await processSinglePage(docID: job.docID, pageID: job.pageID, autoDetectQuad: job.autoDetectQuad)
+            await processSinglePage(
+                docID: job.docID,
+                pageID: job.pageID,
+                autoDetectQuad: job.autoDetectQuad,
+                originatingGeneration: job.generation
+            )
             processingPageIDs.remove(job.pageID)
         }
     }
 
-    private func processSinglePage(docID: UUID, pageID: UUID, autoDetectQuad: Bool) async {
+    private func processSinglePage(
+        docID: UUID,
+        pageID: UUID,
+        autoDetectQuad: Bool,
+        originatingGeneration: UUID
+    ) async {
+        guard !Task.isCancelled, !isResettingAllData else { return }
+        guard await repository.libraryGeneration == originatingGeneration else { return }
         guard var doc = try? await repository.loadDocument(id: docID),
               var page = doc.pages.first(where: { $0.id == pageID }),
               page.sourceKind != .pdfImport else {
@@ -1153,18 +1434,18 @@ public final class PaperkeepStore {
         let origURL = repository.originalFileURL(docID: docID, page: page)
 
         // P0.1: Run document segmentation directly on the actual upright captured still photo!
-        // Never apply live video-preview quads directly (avoids FOV / aspect-ratio / shutter-lag amputation).
         if autoDetectQuad && page.edits.cropQuad == .fullFrame {
             let initialRev = page.edits.processingRevision
             let stillQuad = await Task.detached(priority: .userInitiated) {
                 LocalOCREngine.detectDocumentQuad(imageURL: origURL)
             }.value
+            guard !Task.isCancelled, await repository.libraryGeneration == originatingGeneration else { return }
             if let stillQuad,
                var latestDoc = try? await repository.loadDocument(id: docID),
                let idx = latestDoc.pages.firstIndex(where: { $0.id == pageID }),
                latestDoc.pages[idx].edits.processingRevision == initialRev {
                 _ = DocumentMutationEngine.updateCrop(in: &latestDoc, pageID: pageID, cropQuad: stillQuad)
-                try? await repository.saveManifest(latestDoc)
+                try? await repository.updateExistingDocument(latestDoc, expectedGeneration: originatingGeneration)
                 doc = latestDoc
                 page = latestDoc.pages[idx]
             }
@@ -1178,11 +1459,13 @@ public final class PaperkeepStore {
             let processed = try await Task.detached(priority: .userInitiated) {
                 try ImageProcessingEngine.processPage(originalURL: origURL, edits: edits)
             }.value
+            guard !Task.isCancelled, await repository.libraryGeneration == originatingGeneration else { return }
 
             let assetCommit = try await repository.saveProcessedAssets(
                 docID: docID,
                 pageID: pageID,
                 expectedRevision: expectedRevision,
+                expectedGeneration: originatingGeneration,
                 processedData: processed.jpegData,
                 thumbnailData: processed.thumbnailData,
                 pixelWidth: processed.pixelWidth,
@@ -1198,29 +1481,36 @@ public final class PaperkeepStore {
             let ocr = try await Task.detached(priority: .utility) {
                 try LocalOCREngine.recognizeText(imageURL: processedURL, processingRevision: expectedRevision)
             }.value
+            guard !Task.isCancelled, await repository.libraryGeneration == originatingGeneration else { return }
 
-            let ocrCommit = try await repository.saveOCRRecord(docID: docID, pageID: pageID, record: ocr)
+            let ocrCommit = try await repository.saveOCRRecord(
+                docID: docID,
+                pageID: pageID,
+                record: ocr,
+                expectedGeneration: originatingGeneration
+            )
             if ocrCommit.committed {
-                var freshDoc = ocrCommit.document
-                // Smart, helpful title & metadata extraction for receipts & business cards (first page only, non-intrusive!)
-                if freshDoc.pages.first?.id == pageID {
-                    if let receipt = DocumentMutationEngine.extractReceiptInfo(from: ocr.fullText) {
-                        freshDoc.receiptInfo = receipt
-                        if freshDoc.kind == .document { freshDoc.kind = .receipt }
-                        if freshDoc.title.hasPrefix("Scan ") || freshDoc.title.hasPrefix("Document ") {
-                            let merchant = (receipt.merchant ?? "Store").prefix(24)
-                            freshDoc.title = "\(merchant) Receipt"
-                        }
-                    } else if let contact = DocumentMutationEngine.extractContactInfo(from: ocr.fullText) {
-                        freshDoc.contactInfo = contact
-                        if freshDoc.kind == .document { freshDoc.kind = .businessCard }
-                    }
-                    try? await repository.saveManifest(freshDoc)
-                }
+                // M9 Concurrency Fix: Commit smart OCR metadata via generation- & existence-checked repository method
+                // so delayed OCR can NEVER resurrect a deleted scan OR overwrite `trashedAt`!
+                let receipt = DocumentMutationEngine.extractReceiptInfo(from: ocr.fullText)
+                let contact = receipt == nil ? DocumentMutationEngine.extractContactInfo(from: ocr.fullText) : nil
+                let suggestedKind: DocumentKind? = receipt != nil ? .receipt : (contact != nil ? .businessCard : nil)
+                let suggestedTitle: String? = receipt.map { "\(String(($0.merchant ?? "Store").prefix(24))) Receipt" }
+                _ = try? await repository.commitOCRMetadataIfCurrent(
+                    docID: docID,
+                    pageID: pageID,
+                    expectedProcessingRevision: expectedRevision,
+                    expectedGeneration: originatingGeneration,
+                    receiptInfo: receipt,
+                    contactInfo: contact,
+                    suggestedKind: suggestedKind,
+                    suggestedAutoTitle: suggestedTitle
+                )
             }
+            guard !Task.isCancelled, await repository.libraryGeneration == originatingGeneration else { return }
             try? await reloadLists()
         } catch {
-            // Silently tolerate cancelled/deleted mid-flight jobs; never crash UI!
+            // Silently tolerate cancelled/deleted/reset mid-flight jobs; never crash UI!
         }
     }
 

@@ -27,6 +27,9 @@ public struct HomeLibraryView: View {
     @State private var activeCameraSession: ActiveCameraSession?
     @State private var folderScope: FolderScope = .allScans
     @State private var selectedTagFilterIDs: Set<UUID> = []
+    @State private var isSelectingScans = false
+    @State private var selectedScanIDs: Set<UUID> = []
+    @State private var frozenDeleteCandidateIDs: [UUID]?
     @State private var showingFolderManager = false
     @State private var showingTagFilter = false
     @State private var showingNewSubfolderSheet = false
@@ -109,22 +112,35 @@ public struct HomeLibraryView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
                         headerBar
-                        giantScanHeroButton
-                        importActionRow
-                        folderNavigationStrip
+                        if !isSelectingScans {
+                            giantScanHeroButton
+                            importActionRow
+                            folderNavigationStrip
+                        }
                         recentScansSection
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 12)
-                    .padding(.bottom, 36)
+                    .padding(.bottom, isSelectingScans ? 110 : 36)
                 }
 
-                if let banner = store.bannerMessage {
+                if isSelectingScans {
+                    selectionBottomActionBar
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if let banner = store.bannerMessage {
+                    let undoTitle: String? = (store.bannerUndoOrganizationAction && store.canUndoOrganization)
+                        || (store.bannerUndoTrashAction && store.canUndoTrashBatch) ? "Undo" : nil
                     CalmToastBanner(
                         message: banner,
-                        actionTitle: store.bannerUndoOrganizationAction && store.canUndoOrganization ? "Undo" : nil,
+                        actionTitle: undoTitle,
                         onAction: {
-                            Task { await store.undoOrganization() }
+                            Task {
+                                if store.bannerUndoTrashAction && store.canUndoTrashBatch {
+                                    await store.undoLastTrashBatch()
+                                } else if store.bannerUndoOrganizationAction && store.canUndoOrganization {
+                                    await store.undoOrganization()
+                                }
+                            }
                         }
                     )
                     .padding(.bottom, 18)
@@ -238,11 +254,45 @@ public struct HomeLibraryView: View {
             }
         }
         .onChange(of: store.organization.revision) { _, _ in
-            // If current folder was deleted, return cleanly to All Scans so nothing appears empty/broken!
+            // If current folder was deleted, return cleanly to All Scans and cancel selection so scope never silently widens!
             if case .folder(let id) = folderScope, store.organization.foldersByID[id] == nil {
                 folderScope = .allScans
+                exitSelectionMode()
             }
             selectedTagFilterIDs = selectedTagFilterIDs.filter { store.organization.tagsByID[$0] != nil }
+        }
+        .onChange(of: store.documents.count) { _, _ in
+            // Keep selected IDs strictly bounded to currently visible filtered documents
+            let visibleIDs = Set(filteredDocuments.map(\.id))
+            selectedScanIDs = selectedScanIDs.intersection(visibleIDs)
+            if isSelectingScans && filteredDocuments.isEmpty {
+                exitSelectionMode()
+            }
+        }
+        .confirmationDialog(
+            "Move \(frozenDeleteCandidateIDs?.count ?? 0) Scan\((frozenDeleteCandidateIDs?.count ?? 0) == 1 ? "" : "s") to Trash?",
+            isPresented: Binding(
+                get: { frozenDeleteCandidateIDs != nil },
+                set: { if !$0 { frozenDeleteCandidateIDs = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Move \(frozenDeleteCandidateIDs?.count ?? 0) Scan\((frozenDeleteCandidateIDs?.count ?? 0) == 1 ? "" : "s") to Trash", role: .destructive) {
+                if let idsToTrash = frozenDeleteCandidateIDs {
+                    frozenDeleteCandidateIDs = nil
+                    exitSelectionMode()
+                    Task { _ = await store.moveDocumentsToTrash(ids: idsToTrash) }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                frozenDeleteCandidateIDs = nil
+            }
+        } message: {
+            if let folder = activeFolder, !store.childFolders(of: folder.id).isEmpty {
+                Text("Includes scans in subfolders of “\(folder.name)”. You can restore them from Trash Archive in Settings for 30 days.")
+            } else {
+                Text("You can restore them from Trash Archive in Settings for 30 days.")
+            }
         }
         .alert("Rename Scan", isPresented: Binding(
             get: { documentPendingRename != nil },
@@ -626,21 +676,92 @@ public struct HomeLibraryView: View {
         }
     }
 
+    private var selectAllScopedLabel: String {
+        let count = filteredDocuments.count
+        let allVisibleIDs = Set(filteredDocuments.map(\.id))
+        if !allVisibleIDs.isEmpty && allVisibleIDs.isSubset(of: selectedScanIDs) {
+            return "Deselect All"
+        }
+        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Select All \(count) Results"
+        }
+        if !selectedTagFilterIDs.isEmpty {
+            return "Select All \(count) Matches"
+        }
+        if let folder = activeFolder {
+            return "Select All \(count) in \(folder.name)"
+        }
+        if folderScope == .unfiled {
+            return "Select All \(count) Unfiled"
+        }
+        return "Select All \(count)"
+    }
+
     private var recentScansSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(sectionHeadingTitle)
-                    .font(.title2.weight(.bold))
-                    .foregroundStyle(PaperkeepTheme.inkPrimary)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                if !filteredDocuments.isEmpty {
-                    Text("\(filteredDocuments.count)")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(PaperkeepTheme.inkSecondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(PaperkeepTheme.surfaceSubtle))
+            if isSelectingScans {
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("\(selectedScanIDs.count) Selected")
+                                    .font(.headline.weight(.bold))
+                                    .foregroundStyle(PaperkeepTheme.inkPrimary)
+                                Spacer()
+                                Button("Cancel") { exitSelectionMode() }
+                                    .font(.headline.weight(.semibold))
+                                    .foregroundStyle(PaperkeepTheme.inkSecondary)
+                                    .frame(minHeight: 46)
+                            }
+                            selectAllScopeButton
+                        }
+                    } else {
+                        HStack(spacing: 10) {
+                            selectAllScopeButton
+                            Spacer(minLength: 4)
+                            Text("\(selectedScanIDs.count) Selected")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(PaperkeepTheme.inkPrimary)
+                            Button("Cancel") { exitSelectionMode() }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(PaperkeepTheme.inkSecondary)
+                                .frame(minHeight: 46)
+                                .padding(.leading, 4)
+                        }
+                    }
+                }
+            } else {
+                HStack(spacing: 10) {
+                    Text(sectionHeadingTitle)
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(PaperkeepTheme.inkPrimary)
+                        .accessibilityAddTraits(.isHeader)
+                    if !filteredDocuments.isEmpty {
+                        Text("\(filteredDocuments.count)")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PaperkeepTheme.inkSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(PaperkeepTheme.surfaceSubtle))
+                    }
+                    Spacer()
+                    if !filteredDocuments.isEmpty {
+                        Button {
+                            withAnimation(PaperkeepTheme.controlPressAnimation(reduceMotion: reduceMotion)) {
+                                isSelectingScans = true
+                                selectedScanIDs.removeAll()
+                            }
+                        } label: {
+                            Text("Select")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(PaperkeepTheme.forestPrimary)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 38)
+                                .background(Capsule().fill(PaperkeepTheme.surface))
+                                .overlay(Capsule().strokeBorder(PaperkeepTheme.hairline, lineWidth: 1))
+                        }
+                        .accessibilityLabel("Select multiple scans to delete")
+                    }
                 }
             }
 
@@ -764,8 +885,51 @@ public struct HomeLibraryView: View {
 
     @ViewBuilder
     private func recentScanRow(_ doc: ScanDocument) -> some View {
+        let isSelected = selectedScanIDs.contains(doc.id)
+
         Group {
-            if dynamicTypeSize.isAccessibilitySize {
+            if isSelectingScans {
+                Button {
+                    toggleSelection(for: doc.id)
+                } label: {
+                    HStack(spacing: 14) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 26, weight: .semibold))
+                            .foregroundStyle(isSelected ? PaperkeepTheme.forestPrimary : PaperkeepTheme.inkSecondary.opacity(0.6))
+                            .frame(width: 32)
+
+                        BoundedDiskImageView(
+                            url: doc.pages.first.flatMap { store.thumbnailURL(docID: doc.id, page: $0) },
+                            maxPixelSize: 220,
+                            contentMode: .fill
+                        )
+                        .frame(width: 50, height: 64)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(PaperkeepTheme.hairline, lineWidth: 1)
+                        )
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(doc.title)
+                                .font(.headline.weight(.semibold))
+                                .foregroundStyle(PaperkeepTheme.inkPrimary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Text(subtitle(for: doc))
+                                .font(.subheadline)
+                                .foregroundStyle(PaperkeepTheme.inkSecondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(doc.title), \(isSelected ? "selected" : "not selected")")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            } else if dynamicTypeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         BoundedDiskImageView(
@@ -871,8 +1035,82 @@ public struct HomeLibraryView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(PaperkeepTheme.hairline, lineWidth: 1)
+                .strokeBorder(
+                    isSelectingScans && isSelected ? PaperkeepTheme.forestPrimary : PaperkeepTheme.hairline,
+                    lineWidth: isSelectingScans && isSelected ? 2 : 1
+                )
         )
+    }
+
+    private var selectionBottomActionBar: some View {
+        let count = selectedScanIDs.count
+        return VStack(spacing: 0) {
+            Button {
+                // M9 P0 invariant: freeze exact UUID snapshot when opening confirmation!
+                let frozen = filteredDocuments.map(\.id).filter { selectedScanIDs.contains($0) }
+                guard !frozen.isEmpty else { return }
+                frozenDeleteCandidateIDs = frozen
+            } label: {
+                Label(
+                    count == 0
+                        ? "Tap Scans to Select"
+                        : "Move \(count) Scan\(count == 1 ? "" : "s") to Trash",
+                    systemImage: "trash.fill"
+                )
+                .font(.headline.weight(.bold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, minHeight: 58)
+                .background(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(count == 0 ? PaperkeepTheme.inkSecondary.opacity(0.45) : PaperkeepTheme.destructive)
+                )
+            }
+            .disabled(count == 0)
+            .buttonStyle(PaperkeepTactileButtonStyle())
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .background(
+            PaperkeepTheme.surface
+                .overlay(alignment: .top) {
+                    Rectangle().fill(PaperkeepTheme.hairline).frame(height: 1)
+                }
+                .ignoresSafeArea(edges: .bottom)
+        )
+    }
+
+    private var selectAllScopeButton: some View {
+        Button {
+            let visibleIDs = Set(filteredDocuments.map(\.id))
+            if !visibleIDs.isEmpty && visibleIDs.isSubset(of: selectedScanIDs) {
+                selectedScanIDs.removeAll()
+            } else {
+                selectedScanIDs = visibleIDs
+            }
+        } label: {
+            Text(selectAllScopedLabel)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(PaperkeepTheme.forestPrimary)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                .minimumScaleFactor(0.85)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 46)
+                .background(Capsule().fill(PaperkeepTheme.surface))
+                .overlay(Capsule().strokeBorder(PaperkeepTheme.forestPrimary.opacity(0.45), lineWidth: 1))
+        }
+    }
+
+    private func toggleSelection(for docID: UUID) {
+        if selectedScanIDs.contains(docID) {
+            selectedScanIDs.remove(docID)
+        } else {
+            selectedScanIDs.insert(docID)
+        }
+    }
+
+    private func exitSelectionMode() {
+        isSelectingScans = false
+        selectedScanIDs.removeAll()
     }
 
     private func rowOptionsMenu(for doc: ScanDocument) -> some View {

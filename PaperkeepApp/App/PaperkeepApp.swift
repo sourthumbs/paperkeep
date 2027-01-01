@@ -21,6 +21,7 @@ struct PaperkeepApp: App {
             ZStack {
                 if let store {
                     HomeLibraryView(store: store)
+                        .id(store.uiResetGeneration)
                         .task {
                             await store.bootstrap()
                             #if DEBUG

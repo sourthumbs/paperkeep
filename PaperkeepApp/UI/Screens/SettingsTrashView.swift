@@ -4,9 +4,16 @@ import SwiftUI
 /// Settings & 30-Day Recoverable Trash Archive.
 /// Every toggle uses plain English and defaults to the safest elderly-friendly setting.
 public struct SettingsTrashView: View {
+    private struct FrozenTrashSelection: Equatable {
+        let documentIDs: [UUID]
+    }
+
     @Bindable public var store: PaperkeepStore
     @Environment(\.dismiss) private var dismiss
     @State private var confirmPermanentDelete: ScanDocument?
+    @State private var confirmMoveAllSelection: FrozenTrashSelection?
+    @State private var confirmEmptyTrashSelection: FrozenTrashSelection?
+    @State private var showingDeleteAllDataSheet = false
 
     public init(store: PaperkeepStore) {
         self.store = store
@@ -82,6 +89,39 @@ public struct SettingsTrashView: View {
                 }
 
                 Section {
+                    Button(role: .destructive) {
+                        // M9.1 P0.5: Freeze the exact active document UUIDs when confirmation opens!
+                        let ids = store.documents.map(\.id)
+                        if !ids.isEmpty {
+                            confirmMoveAllSelection = FrozenTrashSelection(documentIDs: ids)
+                        }
+                    } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "trash.slash")
+                                .font(.title3.weight(.semibold))
+                                .frame(width: 30)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Move All Scans to Trash")
+                                    .font(.body.weight(.semibold))
+                                Text(
+                                    store.documents.isEmpty
+                                        ? "No active scans to remove"
+                                        : "Moves all \(store.documents.count) active scan\(store.documents.count == 1 ? "" : "s") into 30-day Trash"
+                                )
+                                .font(.footnote)
+                                .foregroundStyle(PaperkeepTheme.inkSecondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .disabled(store.documents.isEmpty)
+                } header: {
+                    Text("Storage & Bulk Actions")
+                } footer: {
+                    Text("Moving scans to Trash keeps them recoverable for 30 days and leaves your folders and tags intact.")
+                }
+
+                Section {
                     if store.trashedDocuments.isEmpty {
                         HStack(spacing: 12) {
                             Image(systemName: "trash")
@@ -91,6 +131,32 @@ public struct SettingsTrashView: View {
                         }
                         .padding(.vertical, 6)
                     } else {
+                        HStack(spacing: 10) {
+                            Button {
+                                Task { _ = await store.restoreAllFromTrash() }
+                            } label: {
+                                Label("Restore All", systemImage: "arrow.uturn.backward.circle.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(PaperkeepTheme.forestPrimary)
+
+                            Button(role: .destructive) {
+                                // M9.1 P0.5: Freeze exact trashed UUIDs so scans trashed later are never swept up!
+                                let ids = store.trashedDocuments.map(\.id)
+                                if !ids.isEmpty {
+                                    confirmEmptyTrashSelection = FrozenTrashSelection(documentIDs: ids)
+                                }
+                            } label: {
+                                Label("Empty Trash", systemImage: "trash.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .padding(.vertical, 4)
+
                         ForEach(store.trashedDocuments) { doc in
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack {
@@ -134,6 +200,30 @@ public struct SettingsTrashView: View {
                 } footer: {
                     Text("Deleted scans stay here for 30 days so nothing is ever lost by mistake.")
                 }
+
+                Section {
+                    Button(role: .destructive) {
+                        showingDeleteAllDataSheet = true
+                    } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.title3.weight(.semibold))
+                                .frame(width: 30)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Delete All Data…")
+                                    .font(.body.weight(.bold))
+                                Text("Permanently erase every scan, folder, tag, and setting on this iPhone")
+                                    .font(.footnote)
+                                    .foregroundStyle(PaperkeepTheme.inkSecondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                } header: {
+                    Text("Reset Paperkeep")
+                } footer: {
+                    Text("For peace of mind before switching or giving away your phone. Backups you saved to Files or cloud drives are never affected.")
+                }
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -145,13 +235,60 @@ public struct SettingsTrashView: View {
                     .font(.headline)
                 }
             }
+            .alert(
+                "Move All \(confirmMoveAllSelection?.documentIDs.count ?? 0) Scans to Trash?",
+                isPresented: Binding(
+                    get: { confirmMoveAllSelection != nil },
+                    set: { if !$0 { confirmMoveAllSelection = nil } }
+                )
+            ) {
+                Button("Move All to Trash", role: .destructive) {
+                    if let sel = confirmMoveAllSelection {
+                        confirmMoveAllSelection = nil
+                        Task { _ = await store.moveAllActiveScansToTrash(frozenIDs: sel.documentIDs) }
+                    }
+                }
+                Button("Cancel", role: .cancel) { confirmMoveAllSelection = nil }
+            } message: {
+                Text("You can restore them from Trash Archive for 30 days. Your folders and tags will stay intact.")
+            }
+            .alert(
+                "Empty Trash (\(confirmEmptyTrashSelection?.documentIDs.count ?? 0) Scans)?",
+                isPresented: Binding(
+                    get: { confirmEmptyTrashSelection != nil },
+                    set: { if !$0 { confirmEmptyTrashSelection = nil } }
+                )
+            ) {
+                Button("Empty Trash", role: .destructive) {
+                    if let sel = confirmEmptyTrashSelection {
+                        confirmEmptyTrashSelection = nil
+                        Task { _ = await store.emptyTrash(frozenIDs: sel.documentIDs) }
+                    }
+                }
+                Button("Cancel", role: .cancel) { confirmEmptyTrashSelection = nil }
+            } message: {
+                Text("This permanently deletes only those \(confirmEmptyTrashSelection?.documentIDs.count ?? 0) scans currently in Trash from your iPhone and cannot be undone.")
+            }
+            .sheet(isPresented: $showingDeleteAllDataSheet) {
+                DeleteAllDataSheet(
+                    store: store,
+                    onResetComplete: {
+                        showingDeleteAllDataSheet = false
+                        dismiss()
+                    },
+                    onCancel: {
+                        showingDeleteAllDataSheet = false
+                    }
+                )
+            }
             .alert("Delete Forever?", isPresented: Binding(
                 get: { confirmPermanentDelete != nil },
                 set: { if !$0 { confirmPermanentDelete = nil } }
             )) {
                 Button("Delete Forever", role: .destructive) {
                     if let doc = confirmPermanentDelete {
-                        Task { await store.permanentlyDelete(docID: doc.id) }
+                        // M9.1 P0.5: Strictly revalidate `isTrashed == true` via permanentlyDeleteTrashed!
+                        Task { await store.permanentlyDeleteTrashed(docID: doc.id) }
                     }
                     confirmPermanentDelete = nil
                 }

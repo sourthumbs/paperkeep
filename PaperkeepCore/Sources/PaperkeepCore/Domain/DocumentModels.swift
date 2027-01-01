@@ -440,6 +440,8 @@ public struct ScanDocument: Codable, Hashable, Sendable, Identifiable {
     public var contactInfo: ExtractedContactInfo?
     /// Non-nil when soft-deleted into the 30-day recoverable Trash Archive.
     public var trashedAt: Date?
+    /// Unique transaction identity of the exact Move-to-Trash operation (M9.1 P1.1), cleared on restore!
+    public var trashTransactionID: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -451,7 +453,8 @@ public struct ScanDocument: Codable, Hashable, Sendable, Identifiable {
         deletedPageIDs: Set<UUID> = [],
         receiptInfo: ExtractedReceiptInfo? = nil,
         contactInfo: ExtractedContactInfo? = nil,
-        trashedAt: Date? = nil
+        trashedAt: Date? = nil,
+        trashTransactionID: UUID? = nil
     ) {
         self.schemaVersion = Self.currentSchemaVersion
         self.id = id
@@ -464,6 +467,27 @@ public struct ScanDocument: Codable, Hashable, Sendable, Identifiable {
         self.receiptInfo = receiptInfo
         self.contactInfo = contactInfo
         self.trashedAt = trashedAt
+        self.trashTransactionID = trashTransactionID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, id, title, kind, createdAt, updatedAt, pages, deletedPageIDs, receiptInfo, contactInfo, trashedAt, trashTransactionID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.kind = try c.decodeIfPresent(DocumentKind.self, forKey: .kind) ?? .document
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        self.pages = try c.decodeIfPresent([ScannedPage].self, forKey: .pages) ?? []
+        self.deletedPageIDs = try c.decodeIfPresent(Set<UUID>.self, forKey: .deletedPageIDs) ?? []
+        self.receiptInfo = try c.decodeIfPresent(ExtractedReceiptInfo.self, forKey: .receiptInfo)
+        self.contactInfo = try c.decodeIfPresent(ExtractedContactInfo.self, forKey: .contactInfo)
+        self.trashedAt = try c.decodeIfPresent(Date.self, forKey: .trashedAt)
+        self.trashTransactionID = try c.decodeIfPresent(UUID.self, forKey: .trashTransactionID)
     }
 
     public var isTrashed: Bool {

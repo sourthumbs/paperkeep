@@ -1,10 +1,12 @@
 import Foundation
 
-public enum RepositoryError: Error, LocalizedError, Sendable {
+public enum RepositoryError: Error, LocalizedError, Equatable, Sendable {
     case documentNotFound(UUID)
     case pageNotFound(UUID)
     case invalidImagePayload
     case staleRevisionIgnored
+    case staleLibraryGeneration
+    case blockedByActiveOperation(String)
     case ioFailure(String)
 
     public var errorDescription: String? {
@@ -13,6 +15,8 @@ public enum RepositoryError: Error, LocalizedError, Sendable {
         case .pageNotFound: return "That page could not be found."
         case .invalidImagePayload: return "The image data could not be saved."
         case .staleRevisionIgnored: return "The page was edited before background work finished."
+        case .staleLibraryGeneration: return "The library was reset before this background task finished."
+        case .blockedByActiveOperation(let msg): return msg
         case .ioFailure(let msg): return "Storage error: \(msg)"
         }
     }
@@ -22,11 +26,140 @@ public struct RecoveryReport: Equatable, Sendable {
     public var salvagedPageCount: Int
     public var removedTempFiles: Int
     public var purgedExpiredTrashCount: Int
+    public var completedPendingReset: Bool
 
-    public init(salvagedPageCount: Int = 0, removedTempFiles: Int = 0, purgedExpiredTrashCount: Int = 0) {
+    public init(
+        salvagedPageCount: Int = 0,
+        removedTempFiles: Int = 0,
+        purgedExpiredTrashCount: Int = 0,
+        completedPendingReset: Bool = false
+    ) {
         self.salvagedPageCount = salvagedPageCount
         self.removedTempFiles = removedTempFiles
         self.purgedExpiredTrashCount = purgedExpiredTrashCount
+        self.completedPendingReset = completedPendingReset
+    }
+}
+
+/// Scoped Undo token for a batch Move-to-Trash operation (M9).
+/// Only restores documents whose `trashedAt` still matches this exact batch timestamp!
+public struct TrashUndoRecord: Equatable, Sendable {
+    public let transactionID: UUID
+    public let documentIDs: [UUID]
+    public let trashedAt: Date
+
+    public init(transactionID: UUID = UUID(), documentIDs: [UUID], trashedAt: Date) {
+        self.transactionID = transactionID
+        self.documentIDs = documentIDs
+        self.trashedAt = trashedAt
+    }
+}
+
+public struct TrashBatchResult: Equatable, Sendable {
+    public let transactionID: UUID
+    public let affectedDocumentIDs: [UUID]
+    public let skippedDocumentIDs: [UUID]
+    public let failedDocumentIDs: [UUID]
+    public let trashedAt: Date
+
+    public var undoRecord: TrashUndoRecord? {
+        affectedDocumentIDs.isEmpty ? nil : TrashUndoRecord(
+            transactionID: transactionID,
+            documentIDs: affectedDocumentIDs,
+            trashedAt: trashedAt
+        )
+    }
+}
+
+public enum PermanentDeleteOutcome: Equatable, Sendable {
+    case deleted
+    case blockedByActiveOperation
+    case notFound
+}
+
+public struct PermanentDeleteBatchResult: Equatable, Sendable {
+    public let deletedDocumentIDs: [UUID]
+    public let blockedDocumentIDs: [UUID]
+    public let skippedNotTrashedIDs: [UUID]
+    public let failedDocumentIDs: [UUID]
+}
+
+public enum InventoryCompleteness: String, Equatable, Sendable {
+    case complete
+    case partiallyUnreadable
+    case unavailable
+}
+
+/// Authoritative inventory shown on Stage 1 of Settings → Delete All Data (M9 + M9.1 P1.2).
+public struct ResetInventory: Equatable, Sendable {
+    public let activeDocumentCount: Int
+    public let trashedDocumentCount: Int
+    public let folderCount: Int
+    public let tagCount: Int
+    public let unreadableItemCount: Int
+    public let completeness: InventoryCompleteness
+    /// Deterministic identity fingerprint so Stage 2 detects swapped documents even if counts are identical!
+    public let identityFingerprint: String
+
+    public init(
+        activeDocumentCount: Int,
+        trashedDocumentCount: Int,
+        folderCount: Int,
+        tagCount: Int,
+        unreadableItemCount: Int,
+        completeness: InventoryCompleteness = .complete,
+        identityFingerprint: String = ""
+    ) {
+        self.activeDocumentCount = activeDocumentCount
+        self.trashedDocumentCount = trashedDocumentCount
+        self.folderCount = folderCount
+        self.tagCount = tagCount
+        self.unreadableItemCount = unreadableItemCount
+        self.completeness = completeness
+        self.identityFingerprint = identityFingerprint
+    }
+
+    public var totalDocumentCount: Int {
+        activeDocumentCount + trashedDocumentCount
+    }
+
+    public var hasAnyData: Bool {
+        activeDocumentCount > 0 || trashedDocumentCount > 0 || folderCount > 0 || tagCount > 0 || unreadableItemCount > 0 || completeness != .complete
+    }
+}
+
+public enum ResetMarkerPhase: String, Codable, Equatable, Sendable {
+    case authorized
+    case oldVaultMoved
+    case oldVaultRemoved
+    case finalizingAppCleanup
+}
+
+private struct BatchTrashJournal: Codable {
+    let transactionID: UUID
+    var remainingDocumentIDs: [UUID]
+    let trashedAt: Date
+}
+
+public struct ResetPendingMarker: Codable, Equatable, Sendable {
+    public let resetID: UUID
+    public let oldGeneration: UUID
+    public let pendingVaultPath: String
+    public var phase: ResetMarkerPhase
+    public let createdAt: Date
+
+    public init(
+        resetID: UUID,
+        oldGeneration: UUID,
+        pendingVaultPath: String,
+        phase: ResetMarkerPhase,
+        createdAt: Date = Date()
+    ) {
+        self.resetID = resetID
+        self.oldGeneration = oldGeneration
+        self.pendingVaultPath = pendingVaultPath
+        self.phase = phase
+        self.createdAt = createdAt
     }
 }
 
@@ -76,6 +209,19 @@ public actor DocumentRepository {
     /// Active export leases pinning immutable file paths so concurrent edits cannot delete them mid-export.
     private var activeLeasePaths: [UUID: Set<String>] = [:]
     private var deferredDeletePaths: Set<String> = []
+    /// Monotonic generation token rotated atomically during `resetAllLocalData` so stale async callbacks
+    /// (OCR, delayed captures, background exports) from an earlier library can NEVER resurrect deleted scans!
+    public private(set) var libraryGeneration: UUID = UUID()
+    private var isResetting: Bool = false
+
+    public nonisolated var resetMarkerURL: URL {
+        rootURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(rootURL.lastPathComponent).reset-pending.json")
+    }
+
+    private nonisolated var batchTrashJournalURL: URL {
+        rootURL.appendingPathComponent(".batch_trash_journal.json")
+    }
 
     public init(rootURL: URL) throws {
         self.rootURL = rootURL
@@ -91,6 +237,10 @@ public actor DocumentRepository {
         try fm.createDirectory(at: documentsURL, withIntermediateDirectories: true)
         try fm.createDirectory(at: exportsURL, withIntermediateDirectories: true)
         try fm.createDirectory(at: restoreStagingURL, withIntermediateDirectories: true)
+    }
+
+    public var hasActiveLeases: Bool {
+        !activeLeasePaths.isEmpty
     }
 
     // MARK: - Paths (Revision-Addressed Immutable Assets!)
@@ -330,13 +480,19 @@ public actor DocumentRepository {
         try publishPreparedDocumentDirectory(from: prepDir, documentID: cleanDoc.id)
     }
 
-    private func isPathPinned(_ path: String) -> Bool {
-        activeLeasePaths.values.contains { $0.contains(path) }
+    /// True if `path` itself OR any descendant inside `path` is currently pinned by any active lease (M9 overlapping-lease fix!).
+    private func isPathOrDescendantPinned(_ path: String) -> Bool {
+        let prefix = path.hasSuffix("/") ? path : path + "/"
+        return activeLeasePaths.values.contains { pinnedSet in
+            pinnedSet.contains { pinned in
+                pinned == path || pinned.hasPrefix(prefix) || path.hasPrefix(pinned.hasSuffix("/") ? pinned : pinned + "/")
+            }
+        }
     }
 
     private func scheduleRemoveIfUnpinned(_ url: URL) {
         let cp = canonicalPath(url)
-        if isPathPinned(cp) {
+        if isPathOrDescendantPinned(cp) {
             deferredDeletePaths.insert(cp)
         } else {
             try? fm.removeItem(atPath: cp)
@@ -346,13 +502,22 @@ public actor DocumentRepository {
     private func flushDeferredDeletes() {
         var remaining = Set<String>()
         for path in deferredDeletePaths {
-            if isPathPinned(path) {
+            if isPathOrDescendantPinned(path) {
                 remaining.insert(path)
             } else {
                 try? fm.removeItem(atPath: path)
             }
         }
         deferredDeletePaths = remaining
+    }
+
+    private func ensureNotResetting(expectedGeneration: UUID? = nil) throws {
+        guard !isResetting else {
+            throw RepositoryError.blockedByActiveOperation("Paperkeep is resetting local data. Please wait a moment.")
+        }
+        if let expectedGeneration, expectedGeneration != libraryGeneration {
+            throw RepositoryError.staleLibraryGeneration
+        }
     }
 
     // MARK: - Atomic Persistence
@@ -379,11 +544,71 @@ public actor DocumentRepository {
     }
 
     public func saveManifest(_ doc: ScanDocument) throws {
+        try ensureNotResetting()
         let data = try encoder.encode(doc)
         try writeAtomic(data, to: manifestURL(for: doc.id))
     }
 
+    /// Update an EXISTING document only if it still exists on disk and matches `expectedGeneration` (M9).
+    /// Prevents delayed async tasks from resurrecting a deleted scan!
+    public func updateExistingDocument(_ doc: ScanDocument, expectedGeneration: UUID? = nil) throws {
+        try ensureNotResetting(expectedGeneration: expectedGeneration)
+        let url = manifestURL(for: doc.id)
+        guard fm.fileExists(atPath: url.path) else {
+            throw RepositoryError.documentNotFound(doc.id)
+        }
+        let data = try encoder.encode(doc)
+        try writeAtomic(data, to: url)
+    }
+
+    /// Safely commit smart OCR-derived metadata (receipt / business card / auto-title) ONLY if:
+    /// - Library generation still matches (no reset occurred),
+    /// - Document still exists on disk (never recreates a deleted scan!),
+    /// - First page still matches `pageID` and `expectedProcessingRevision`,
+    /// - Preserves live `trashedAt` and user-edited titles untouched! (M9 concurrency fix)
+    @discardableResult
+    public func commitOCRMetadataIfCurrent(
+        docID: UUID,
+        pageID: UUID,
+        expectedProcessingRevision: Int,
+        expectedGeneration: UUID? = nil,
+        receiptInfo: ExtractedReceiptInfo?,
+        contactInfo: ExtractedContactInfo?,
+        suggestedKind: DocumentKind?,
+        suggestedAutoTitle: String?
+    ) throws -> Bool {
+        try ensureNotResetting(expectedGeneration: expectedGeneration)
+        guard var doc = try? loadDocument(id: docID),
+              doc.pages.first?.id == pageID,
+              doc.pages.first?.edits.processingRevision == expectedProcessingRevision else {
+            return false
+        }
+        var changed = false
+        if let receiptInfo {
+            doc.receiptInfo = receiptInfo
+            changed = true
+        }
+        if let contactInfo {
+            doc.contactInfo = contactInfo
+            changed = true
+        }
+        if let suggestedKind, doc.kind == .document {
+            doc.kind = suggestedKind
+            changed = true
+        }
+        if let suggestedAutoTitle,
+           doc.title.hasPrefix("Scan ") || doc.title.hasPrefix("Document ") {
+            doc.title = suggestedAutoTitle
+            changed = true
+        }
+        if changed {
+            try updateExistingDocument(doc, expectedGeneration: expectedGeneration)
+        }
+        return changed
+    }
+
     public func createDocument(title: String = "New Scan", kind: DocumentKind = .document) throws -> ScanDocument {
+        try ensureNotResetting()
         let doc = ScanDocument(title: title, kind: kind)
         try saveManifest(doc)
         return doc
@@ -522,17 +747,19 @@ public actor DocumentRepository {
         return restored
     }
 
-    /// Commit revision-addressed processed JPEG & thumbnail ONLY if page still exists at `expectedRevision` (P0.1).
+    /// Commit revision-addressed processed JPEG & thumbnail ONLY if page still exists at `expectedRevision` & `expectedGeneration` (P0.1 + M9).
     @discardableResult
     public func saveProcessedAssets(
         docID: UUID,
         pageID: UUID,
         expectedRevision: Int,
+        expectedGeneration: UUID? = nil,
         processedData: Data,
         thumbnailData: Data?,
         pixelWidth: Int,
         pixelHeight: Int
     ) throws -> (document: ScanDocument, committed: Bool) {
+        try ensureNotResetting(expectedGeneration: expectedGeneration)
         var doc = try loadDocument(id: docID)
         guard let idx = doc.pages.firstIndex(where: { $0.id == pageID }),
               doc.pages[idx].edits.processingRevision == expectedRevision else {
@@ -551,23 +778,27 @@ public actor DocumentRepository {
             doc.pages[idx].thumbnailFilename = thumbName
         }
         doc.updatedAt = Date()
-        try saveManifest(doc)
+        try updateExistingDocument(doc, expectedGeneration: expectedGeneration)
         if let oldProc, oldProc.lastPathComponent != procName {
             scheduleRemoveIfUnpinned(oldProc)
         }
         return (doc, true)
     }
 
-    /// Revision-checked async OCR commit (P0.1): discards stale OCR if page was cropped, retaken, or deleted!
+    /// Revision- & generation-checked async OCR commit (P0.1 + M9): discards stale OCR if page was cropped, retaken, deleted, or vault reset!
     @discardableResult
-    public func saveOCRRecord(docID: UUID, pageID: UUID, record: OCRPageRecord) throws -> (document: ScanDocument, committed: Bool) {
+    public func saveOCRRecord(
+        docID: UUID,
+        pageID: UUID,
+        record: OCRPageRecord,
+        expectedGeneration: UUID? = nil
+    ) throws -> (document: ScanDocument, committed: Bool) {
+        try ensureNotResetting(expectedGeneration: expectedGeneration)
         var doc = try loadDocument(id: docID)
         guard let idx = doc.pages.firstIndex(where: { $0.id == pageID }) else {
-            // Page was deleted while OCR was in flight -> silently discard stale result!
             return (doc, false)
         }
         guard record.processingRevision == doc.pages[idx].edits.processingRevision else {
-            // Page was cropped/rotated/retaken while OCR was in flight -> discard stale OCR!
             return (doc, false)
         }
         let data = try encoder.encode(record)
@@ -575,7 +806,7 @@ public actor DocumentRepository {
         try writeAtomic(data, to: dest)
         doc.pages[idx].ocrRevision = record.processingRevision
         doc.updatedAt = Date()
-        try saveManifest(doc)
+        try updateExistingDocument(doc, expectedGeneration: expectedGeneration)
         return (doc, true)
     }
 
@@ -589,44 +820,441 @@ public actor DocumentRepository {
         return loadOCRRecord(from: ocrFileURL(docID: docID, pageID: page.id, revision: rev))
     }
 
-    // MARK: - 30-Day Recoverable Trash Archive
+    // MARK: - 30-Day Recoverable Trash Archive, Bulk Transactions & Exclusive Full Reset (M9)
 
     public func moveDocumentToTrash(id: UUID, now: Date = Date()) throws -> ScanDocument {
+        try ensureNotResetting()
         var doc = try loadDocument(id: id)
-        doc.trashedAt = now
-        doc.updatedAt = now
-        try saveManifest(doc)
+        // Never restart the 30-day Trash countdown if already trashed!
+        if doc.trashedAt == nil {
+            doc.trashedAt = now
+            doc.trashTransactionID = UUID()
+            doc.updatedAt = now
+            try saveManifest(doc)
+        }
         return doc
+    }
+
+    /// Batch Move-to-Trash with a durable per-item journal (`remainingDocumentIDs`), unique `trashTransactionID`
+    /// per batch (M9.1 P0.6 + P1.1), and preservation of existing Trash deadlines for already-trashed scans!
+    public func moveDocumentsToTrash(ids: [UUID], now: Date = Date()) throws -> TrashBatchResult {
+        try ensureNotResetting()
+        let uniqueIDs = Array(NSOrderedSet(array: ids).compactMap { $0 as? UUID })
+        let txID = UUID()
+
+        guard !uniqueIDs.isEmpty else {
+            return TrashBatchResult(
+                transactionID: txID,
+                affectedDocumentIDs: [],
+                skippedDocumentIDs: [],
+                failedDocumentIDs: [],
+                trashedAt: now
+            )
+        }
+
+        // Write durable batch journal tracking remaining unresolved IDs before mutating manifests!
+        var journal = BatchTrashJournal(transactionID: txID, remainingDocumentIDs: uniqueIDs, trashedAt: now)
+        try writeAtomic(try encoder.encode(journal), to: batchTrashJournalURL)
+
+        var affected: [UUID] = []
+        var skipped: [UUID] = []
+        var failed: [UUID] = []
+
+        for id in uniqueIDs {
+            do {
+                var doc = try loadDocument(id: id)
+                if doc.isTrashed {
+                    skipped.append(id)
+                    journal.remainingDocumentIDs.removeAll { $0 == id }
+                    continue
+                }
+                doc.trashedAt = now
+                doc.trashTransactionID = txID
+                doc.updatedAt = now
+                try saveManifest(doc)
+                affected.append(id)
+                journal.remainingDocumentIDs.removeAll { $0 == id }
+            } catch RepositoryError.documentNotFound {
+                skipped.append(id)
+                journal.remainingDocumentIDs.removeAll { $0 == id }
+            } catch {
+                failed.append(id)
+            }
+        }
+
+        if journal.remainingDocumentIDs.isEmpty {
+            try? fm.removeItem(at: batchTrashJournalURL)
+        } else {
+            // Retain ONLY unresolved failed IDs in journal so already-moved (or later restored!) docs are NEVER re-trashed!
+            try? writeAtomic(try encoder.encode(journal), to: batchTrashJournalURL)
+        }
+
+        return TrashBatchResult(
+            transactionID: txID,
+            affectedDocumentIDs: affected,
+            skippedDocumentIDs: skipped,
+            failedDocumentIDs: failed,
+            trashedAt: now
+        )
+    }
+
+    private func removeDocumentFromPendingBatchTrashJournal(_ id: UUID) {
+        guard fm.fileExists(atPath: batchTrashJournalURL.path),
+              let data = try? Data(contentsOf: batchTrashJournalURL),
+              var journal = try? decoder.decode(BatchTrashJournal.self, from: data) else {
+            return
+        }
+        let before = journal.remainingDocumentIDs.count
+        journal.remainingDocumentIDs.removeAll { $0 == id }
+        if journal.remainingDocumentIDs.count != before {
+            if journal.remainingDocumentIDs.isEmpty {
+                try? fm.removeItem(at: batchTrashJournalURL)
+            } else {
+                try? writeAtomic(try encoder.encode(journal), to: batchTrashJournalURL)
+            }
+        }
     }
 
     public func restoreDocumentFromTrash(id: UUID, now: Date = Date()) throws -> ScanDocument {
+        try ensureNotResetting()
         var doc = try loadDocument(id: id)
         doc.trashedAt = nil
+        doc.trashTransactionID = nil
         doc.updatedAt = now
         try saveManifest(doc)
+        removeDocumentFromPendingBatchTrashJournal(id)
         return doc
     }
 
-    public func permanentlyDeleteDocument(id: UUID) throws {
-        let dir = documentDirectory(for: id)
-        if fm.fileExists(atPath: dir.path) {
-            // M8.1 P1.1: Respect active export/backup leases — defer deletion if any path inside `dir` is pinned!
-            let dirPath = canonicalPath(dir)
-            let pinnedInside = activeLeasePaths.values.contains { set in
-                set.contains { $0 == dirPath || $0.hasPrefix(dirPath + "/") }
-            }
-            if pinnedInside {
-                deferredDeletePaths.insert(dirPath)
-            } else {
-                try fm.removeItem(at: dir)
-            }
+    /// Restore multiple trashed scans cleanly in one batch (preserving original folders & tags where still valid).
+    public func restoreDocumentsFromTrash(ids: [UUID], now: Date = Date()) throws -> [UUID] {
+        try ensureNotResetting()
+        var restored: [UUID] = []
+        for id in Set(ids) {
+            guard var doc = try? loadDocument(id: id), doc.isTrashed else { continue }
+            doc.trashedAt = nil
+            doc.trashTransactionID = nil
+            doc.updatedAt = now
+            try saveManifest(doc)
+            removeDocumentFromPendingBatchTrashJournal(id)
+            restored.append(id)
         }
+        return restored
+    }
+
+    /// Transaction-ID-scoped Undo for a specific batch Move-to-Trash (M9.1 P1.1):
+    /// Matches exact `doc.trashTransactionID == record.transactionID`, so two trash operations within the same second
+    /// NEVER collide and a restored-then-retrashed scan is NEVER resurrected by an older Undo!
+    public func undoTrashBatch(_ record: TrashUndoRecord, now: Date = Date()) throws -> [UUID] {
+        try ensureNotResetting()
+        var restored: [UUID] = []
+        for id in record.documentIDs {
+            guard var doc = try? loadDocument(id: id),
+                  doc.isTrashed,
+                  doc.trashTransactionID == record.transactionID else {
+                continue
+            }
+            doc.trashedAt = nil
+            doc.trashTransactionID = nil
+            doc.updatedAt = now
+            try saveManifest(doc)
+            removeDocumentFromPendingBatchTrashJournal(id)
+            restored.append(id)
+        }
+        return restored
+    }
+
+    /// Permanently delete a document ONLY when no active export/backup lease pins any file inside it (M9.1 P0.1).
+    /// Eliminates deferred whole-document deletion so a subsequently restored scan can NEVER be deleted on lease release!
+    @discardableResult
+    public func permanentlyDeleteDocumentWithOutcome(id: UUID) throws -> PermanentDeleteOutcome {
+        try ensureNotResetting()
+        let dir = documentDirectory(for: id)
+        guard fm.fileExists(atPath: dir.path) else {
+            return .notFound
+        }
+        let dirPath = canonicalPath(dir)
+        if isPathOrDescendantPinned(dirPath) {
+            return .blockedByActiveOperation
+        }
+        try fm.removeItem(at: dir)
+        removeDocumentFromPendingBatchTrashJournal(id)
         var catalog = loadOrganizationCatalog()
         let beforeRev = catalog.revision
         OrganizationEngine.purgeDocumentReferences(docID: id, in: &catalog)
         if catalog.revision != beforeRev {
             try? saveOrganizationCatalog(catalog)
         }
+        return .deleted
+    }
+
+    public func permanentlyDeleteDocument(id: UUID) throws {
+        let outcome = try permanentlyDeleteDocumentWithOutcome(id: id)
+        if outcome == .blockedByActiveOperation {
+            throw RepositoryError.blockedByActiveOperation("That scan is currently being exported or backed up. Please try again in a moment.")
+        }
+    }
+
+    /// Empty Trash / Delete Forever (M9 + M9.1 P0.1 + P0.5):
+    /// - Strictly revalidates `doc.isTrashed == true` on EVERY document right before removal.
+    /// - Blocks (never defers!) deletion of any document pinned by an active export/backup lease so restored scans survive!
+    public func permanentlyDeleteTrashedDocuments(ids: [UUID]) throws -> PermanentDeleteBatchResult {
+        try ensureNotResetting()
+        let uniqueIDs = Array(NSOrderedSet(array: ids).compactMap { $0 as? UUID })
+        var deleted: [UUID] = []
+        var blocked: [UUID] = []
+        var skippedNotTrashed: [UUID] = []
+        var failed: [UUID] = []
+
+        for id in uniqueIDs {
+            do {
+                let doc = try loadDocument(id: id)
+                guard doc.isTrashed else {
+                    skippedNotTrashed.append(id)
+                    continue
+                }
+                let dir = documentDirectory(for: id)
+                let dirPath = canonicalPath(dir)
+                if isPathOrDescendantPinned(dirPath) {
+                    blocked.append(id)
+                    continue
+                }
+                if fm.fileExists(atPath: dir.path) {
+                    try fm.removeItem(at: dir)
+                }
+                removeDocumentFromPendingBatchTrashJournal(id)
+                deleted.append(id)
+            } catch RepositoryError.documentNotFound {
+                continue
+            } catch {
+                failed.append(id)
+            }
+        }
+
+        if !deleted.isEmpty {
+            let loaded = loadOrganizationCatalogWithStatus()
+            if loaded.status == .clean || loaded.status == .recoveredFromBackup {
+                var catalog = loaded.catalog
+                let beforeRev = catalog.revision
+                for id in deleted {
+                    OrganizationEngine.purgeDocumentReferences(docID: id, in: &catalog)
+                }
+                if catalog.revision != beforeRev {
+                    try? saveOrganizationCatalog(catalog)
+                }
+            }
+        }
+
+        return PermanentDeleteBatchResult(
+            deletedDocumentIDs: deleted,
+            blockedDocumentIDs: blocked,
+            skippedNotTrashedIDs: skippedNotTrashed,
+            failedDocumentIDs: failed
+        )
+    }
+
+    /// Authoritative local inventory for Settings → Delete All Data (M9.1 P1.2):
+    /// Distinguishes `.complete` vs `.partiallyUnreadable` vs `.unavailable` and returns an identity fingerprint!
+    public func inspectResetInventory() -> ResetInventory {
+        var active = 0
+        var trashed = 0
+        var unreadable = 0
+        var completeness: InventoryCompleteness = .complete
+        var identityTokens: [String] = []
+
+        do {
+            let entries = try fm.contentsOfDirectory(
+                at: documentsURL,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )
+            for dir in entries {
+                let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                guard isDir else { continue }
+                let mURL = dir.appendingPathComponent("manifest.json")
+                if let data = try? Data(contentsOf: mURL),
+                   let doc = try? decoder.decode(ScanDocument.self, from: data) {
+                    if doc.isTrashed { trashed += 1 } else { active += 1 }
+                    identityTokens.append("doc:\(doc.id.uuidString):\(doc.isTrashed ? "T" : "A"):\(doc.pages.count)")
+                } else {
+                    unreadable += 1
+                    completeness = .partiallyUnreadable
+                    identityTokens.append("unreadable:\(dir.lastPathComponent)")
+                }
+            }
+        } catch {
+            completeness = .unavailable
+            unreadable += 1
+        }
+
+        let orgResult = loadOrganizationCatalogWithStatus()
+        switch orgResult.status {
+        case .clean, .recoveredFromBackup:
+            for fid in orgResult.catalog.foldersByID.keys { identityTokens.append("f:\(fid.uuidString)") }
+            for tid in orgResult.catalog.tagsByID.keys { identityTokens.append("t:\(tid.uuidString)") }
+        case .quarantinedCorrupt, .unsupportedFutureSchema:
+            unreadable += 1
+            if completeness == .complete { completeness = .partiallyUnreadable }
+            identityTokens.append("org:damaged")
+        }
+
+        let fingerprint = identityTokens.sorted().joined(separator: "|")
+        return ResetInventory(
+            activeDocumentCount: active,
+            trashedDocumentCount: trashed,
+            folderCount: orgResult.catalog.foldersByID.count,
+            tagCount: orgResult.catalog.tagsByID.count,
+            unreadableItemCount: unreadable,
+            completeness: completeness,
+            identityFingerprint: fingerprint
+        )
+    }
+
+    /// Phased, crash-recoverable full local vault reset (M9.1 P0.2 + P0.3):
+    /// - Writes explicit phased marker: `.authorized` -> `.oldVaultMoved` -> `.oldVaultRemoved` -> `.finalizingAppCleanup`.
+    /// - Leaves marker in `.finalizingAppCleanup` until caller finishes temp/UserDefaults cleanup and calls `markResetCompleted()`
+    ///   (or completes automatically if `completeMarkerAfterVaultWipe == true` for headless Core callers).
+    /// - NEVER suppresses marker write/remove errors, and recovery NEVER deletes a newly created post-reset vault!
+    @discardableResult
+    public func resetAllLocalData(
+        expectedGeneration: UUID? = nil,
+        completeMarkerImmediately: Bool = true
+    ) throws -> UUID {
+        try ensureNotResetting(expectedGeneration: expectedGeneration)
+        guard activeLeasePaths.isEmpty else {
+            throw RepositoryError.blockedByActiveOperation(
+                "Paperkeep is finishing an export or backup. Please wait until it finishes before deleting your data."
+            )
+        }
+
+        isResetting = true
+        defer { isResetting = false }
+
+        let oldGeneration = libraryGeneration
+        let nextGeneration = UUID()
+        libraryGeneration = nextGeneration
+        deferredDeletePaths.removeAll()
+
+        let resetID = UUID()
+        let parentDir = rootURL.deletingLastPathComponent()
+        let pendingVaultURL = parentDir.appendingPathComponent(".\(rootURL.lastPathComponent).resetting-\(resetID.uuidString)", isDirectory: true)
+
+        // Phase 1: Durable `.authorized` marker bound to `oldGeneration`
+        var marker = ResetPendingMarker(
+            resetID: resetID,
+            oldGeneration: oldGeneration,
+            pendingVaultPath: pendingVaultURL.path,
+            phase: .authorized,
+            createdAt: Date()
+        )
+        try writeResetMarker(marker)
+
+        // Phase 2: Move old vault atomically on same volume -> advance marker to `.oldVaultMoved`
+        if fm.fileExists(atPath: rootURL.path) {
+            try fm.moveItem(at: rootURL, to: pendingVaultURL)
+        }
+        marker.phase = .oldVaultMoved
+        try writeResetMarker(marker)
+
+        // Phase 3: Recursively remove moved old vault -> advance marker to `.oldVaultRemoved` BEFORE recreating fresh vault!
+        if fm.fileExists(atPath: pendingVaultURL.path) {
+            try fm.removeItem(at: pendingVaultURL)
+        }
+        guard !fm.fileExists(atPath: pendingVaultURL.path) else {
+            throw RepositoryError.ioFailure("Could not finish removing local data. Please try again.")
+        }
+        marker.phase = .oldVaultRemoved
+        try writeResetMarker(marker)
+
+        // Phase 4: Recreate clean empty vault -> advance marker to `.finalizingAppCleanup`
+        try fm.createDirectory(at: documentsURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: exportsURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: restoreStagingURL, withIntermediateDirectories: true)
+        marker.phase = .finalizingAppCleanup
+        try writeResetMarker(marker)
+
+        if completeMarkerImmediately {
+            try markResetCompleted()
+        }
+        return nextGeneration
+    }
+
+    /// Durably clears the reset marker ONLY AFTER all app-level temporary files & preferences have been removed (M9.1 P0.2 + P0.3).
+    /// Throws on failure rather than suppressing with `try?`!
+    public func markResetCompleted() throws {
+        if fm.fileExists(atPath: resetMarkerURL.path) {
+            try fm.removeItem(at: resetMarkerURL)
+        }
+    }
+
+    private func writeResetMarker(_ marker: ResetPendingMarker) throws {
+        let data = try encoder.encode(marker)
+        try data.write(to: resetMarkerURL, options: .atomic)
+    }
+
+    /// Phase-safe startup reset recovery (M9.1 P0.2 + P0.3):
+    /// - `.authorized`: crash happened before/during move -> move `rootURL` (only if pending doesn't exist yet) & remove pending vault.
+    /// - `.oldVaultMoved`: old vault already moved to `pendingVaultPath` -> remove `pendingVaultPath` (NEVER touch `rootURL`!).
+    /// - `.oldVaultRemoved` / `.finalizingAppCleanup`: old vault is ALREADY gone! Ensure empty dirs exist, NEVER delete a
+    ///   newly initialized library, and return `true` so `PaperkeepStore.bootstrap()` finishes temp/UserDefaults cleanup & removes marker!
+    @discardableResult
+    public func completePendingResetIfNeeded(clearMarkerIfCoreOnly: Bool = true) throws -> Bool {
+        guard fm.fileExists(atPath: resetMarkerURL.path) else { return false }
+        let data = try Data(contentsOf: resetMarkerURL)
+        var marker = try decoder.decode(ResetPendingMarker.self, from: data)
+        let pendingURL = URL(fileURLWithPath: marker.pendingVaultPath)
+
+        switch marker.phase {
+        case .authorized:
+            if !fm.fileExists(atPath: pendingURL.path), fm.fileExists(atPath: rootURL.path) {
+                try fm.moveItem(at: rootURL, to: pendingURL)
+            }
+            marker.phase = .oldVaultMoved
+            try writeResetMarker(marker)
+            if fm.fileExists(atPath: pendingURL.path) {
+                try fm.removeItem(at: pendingURL)
+            }
+            marker.phase = .oldVaultRemoved
+            try writeResetMarker(marker)
+            try fm.createDirectory(at: documentsURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: exportsURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: restoreStagingURL, withIntermediateDirectories: true)
+            marker.phase = .finalizingAppCleanup
+            try writeResetMarker(marker)
+
+        case .oldVaultMoved:
+            // NEVER move/delete `rootURL` here — only remove the already-moved `pendingURL`!
+            if fm.fileExists(atPath: pendingURL.path) {
+                try fm.removeItem(at: pendingURL)
+            }
+            marker.phase = .oldVaultRemoved
+            try writeResetMarker(marker)
+            try fm.createDirectory(at: documentsURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: exportsURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: restoreStagingURL, withIntermediateDirectories: true)
+            marker.phase = .finalizingAppCleanup
+            try writeResetMarker(marker)
+
+        case .oldVaultRemoved:
+            // Old vault already removed! NEVER touch any new scans in `rootURL`!
+            try fm.createDirectory(at: documentsURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: exportsURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: restoreStagingURL, withIntermediateDirectories: true)
+            marker.phase = .finalizingAppCleanup
+            try writeResetMarker(marker)
+
+        case .finalizingAppCleanup:
+            // Old vault already gone & empty vault initialized! NEVER touch any new scans in `rootURL`!
+            try fm.createDirectory(at: documentsURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: exportsURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: restoreStagingURL, withIntermediateDirectories: true)
+        }
+
+        libraryGeneration = UUID()
+        if clearMarkerIfCoreOnly {
+            try markResetCompleted()
+        }
+        return true
     }
 
     // MARK: - Single Authoritative Organization Catalog (Atomic `organization.json`)
@@ -758,8 +1386,48 @@ public actor DocumentRepository {
 
     // MARK: - Startup Crash Recovery (Respecting Deletion Tombstones P0.4!)
 
-    public func recoverInterruptedWrites(now: Date = Date(), trashRetentionDays: Int = 30) throws -> RecoveryReport {
+    public func recoverInterruptedWrites(
+        now: Date = Date(),
+        trashRetentionDays: Int = 30,
+        clearResetMarkerAfterVaultRecovery: Bool = true
+    ) throws -> RecoveryReport {
         var report = RecoveryReport()
+
+        // M9.1 P0.2 + P0.3: ALWAYS complete any interrupted full reset BEFORE touching restore journals or orphan salvage!
+        if try completePendingResetIfNeeded(clearMarkerIfCoreOnly: clearResetMarkerAfterVaultRecovery) {
+            report.completedPendingReset = true
+            return report
+        }
+
+        // M9.1 P0.6: Reconcile ONLY unresolved `remainingDocumentIDs` from an interrupted batch Trash journal,
+        // retaining journal if any manifest write fails!
+        if fm.fileExists(atPath: batchTrashJournalURL.path),
+           let jData = try? Data(contentsOf: batchTrashJournalURL),
+           var batchJournal = try? decoder.decode(BatchTrashJournal.self, from: jData) {
+            var stillPending: [UUID] = []
+            for id in batchJournal.remainingDocumentIDs {
+                do {
+                    var doc = try loadDocument(id: id)
+                    if !doc.isTrashed {
+                        doc.trashedAt = batchJournal.trashedAt
+                        doc.trashTransactionID = batchJournal.transactionID
+                        doc.updatedAt = batchJournal.trashedAt
+                        try saveManifest(doc)
+                    }
+                } catch RepositoryError.documentNotFound {
+                    continue
+                } catch {
+                    stillPending.append(id)
+                }
+            }
+            if stillPending.isEmpty {
+                try? fm.removeItem(at: batchTrashJournalURL)
+                report.removedTempFiles += 1
+            } else {
+                batchJournal.remainingDocumentIDs = stillPending
+                try? writeAtomic(try encoder.encode(batchJournal), to: batchTrashJournalURL)
+            }
+        }
 
         // M8.1 P0.3: Reconcile any durable write-ahead RestoreJournal BEFORE cleaning staging directories!
         // Reconciles BOTH `committedSourceToDestMap` AND any `intendedSourceToDestMap` entries whose live directory

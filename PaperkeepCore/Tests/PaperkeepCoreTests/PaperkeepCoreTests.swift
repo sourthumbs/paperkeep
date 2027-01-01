@@ -1806,6 +1806,198 @@ final class PaperkeepCoreTests: XCTestCase {
         }
     }
 
+    // MARK: - 15. M9 Red Team: Bulk Trash, Scoped Undo, Empty Trash, Overlapping Leases, Stale OCR & Crash-Safe Full Reset
+
+    func testM9BulkTrashScopedUndoEmptyTrashOverlappingLeasesStaleOCRAndCrashReset() async throws {
+        let (repo, tmpDir) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let jpeg = try renderSyntheticDocumentJPEG(labels: [("MEDICAL BILL 2027", CGPoint(x: 0.12, y: 0.80), 46)])
+
+        // 1. Create 5 active docs + 1 doc already trashed 10 days ago
+        var activeIDs: [UUID] = []
+        for i in 1...5 {
+            let d = try await repo.createDocument(title: "Scan \(i)")
+            _ = try await repo.appendCapturedPage(to: d.id, originalData: jpeg)
+            activeIDs.append(d.id)
+        }
+        let oldTrashedDoc = try await repo.createDocument(title: "Old Trash")
+        let tenDaysAgo = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 10 * 86_400)
+        _ = try await repo.moveDocumentToTrash(id: oldTrashedDoc.id, now: tenDaysAgo)
+
+        // Batch move all 6 IDs -> only the 5 active docs move; oldTrashedDoc keeps its 10-day-old deadline!
+        let batchNow = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        let batchRes = try await repo.moveDocumentsToTrash(ids: activeIDs + [oldTrashedDoc.id], now: batchNow)
+        XCTAssertEqual(batchRes.affectedDocumentIDs.count, 5)
+        XCTAssertEqual(batchRes.skippedDocumentIDs, [oldTrashedDoc.id])
+        let oldReloaded = try await repo.loadDocument(id: oldTrashedDoc.id)
+        XCTAssertEqual(oldReloaded.trashedAt?.timeIntervalSince1970 ?? 0, tenDaysAgo.timeIntervalSince1970, accuracy: 1.0, "Existing Trash deadline must NEVER restart!")
+
+        // 2. Transaction-ID Scoped Batch Undo (M9.1 P1.1): restore doc[0], re-trash it WITHIN THE SAME SECOND, then Undo original batch -> doc[0] stays trashed!
+        let undoRec = try XCTUnwrap(batchRes.undoRecord)
+        _ = try await repo.restoreDocumentFromTrash(id: activeIDs[0], now: batchNow)
+        _ = try await repo.moveDocumentToTrash(id: activeIDs[0], now: batchNow)
+        let undoneIDs = try await repo.undoTrashBatch(undoRec)
+        XCTAssertEqual(Set(undoneIDs), Set(activeIDs[1...4]))
+        let retrashCheck = try await repo.loadDocument(id: activeIDs[0])
+        XCTAssertTrue(retrashCheck.isTrashed, "Re-trashed document in the SAME second must NOT be resurrected by older batch Undo!")
+
+        // 3. Empty Trash revalidates `isTrashed` right before deletion (concurrently restored doc MUST survive!)
+        let emptyRes = try await repo.permanentlyDeleteTrashedDocuments(ids: [activeIDs[0], oldTrashedDoc.id, activeIDs[1]])
+        XCTAssertEqual(Set(emptyRes.deletedDocumentIDs), Set([activeIDs[0], oldTrashedDoc.id]))
+        XCTAssertEqual(emptyRes.skippedNotTrashedIDs, [activeIDs[1]], "Active scan must NEVER be deleted by Empty Trash!")
+        let remainingActiveCount = try await repo.listDocuments(includeTrashed: false).count
+        XCTAssertEqual(remainingActiveCount, 4)
+
+        // 4. M9.1 P0.1: Active lease BLOCKS permanent document deletion (never blind-defers!) -> restore -> lease release -> restored scan SURVIVES!
+        let leasedDocID = activeIDs[1]
+        _ = try await repo.moveDocumentToTrash(id: leasedDocID)
+        let lease1 = try await repo.acquireExportLease(for: leasedDocID)
+        let lease2 = try await repo.acquireExportLease(for: leasedDocID)
+        let blockedBatch = try await repo.permanentlyDeleteTrashedDocuments(ids: [leasedDocID])
+        XCTAssertEqual(blockedBatch.blockedDocumentIDs, [leasedDocID])
+        XCTAssertTrue(blockedBatch.deletedDocumentIDs.isEmpty)
+        // User restores the scan BEFORE leases release!
+        _ = try await repo.restoreDocumentFromTrash(id: leasedDocID)
+        await repo.releaseExportLease(lease2.leaseID)
+        await repo.releaseExportLease(lease1.leaseID)
+        let survivedDoc = try await repo.loadDocument(id: leasedDocID)
+        XCTAssertFalse(survivedDoc.isTrashed, "P0.1: Restored scan MUST survive subsequent lease releases!")
+        // Now delete it cleanly when no lease is active to keep counts consistent below
+        try await repo.permanentlyDeleteDocument(id: leasedDocID)
+
+        // 5. Stale OCR metadata commit NEVER resurrects deleted scan & NEVER clears `trashedAt`!
+        let staleTarget = try await repo.loadDocument(id: activeIDs[2])
+        _ = try await repo.moveDocumentToTrash(id: staleTarget.id)
+        let committedTrashed = try await repo.commitOCRMetadataIfCurrent(
+            docID: staleTarget.id,
+            pageID: staleTarget.pages[0].id,
+            expectedProcessingRevision: staleTarget.pages[0].edits.processingRevision,
+            receiptInfo: ExtractedReceiptInfo(merchant: "Pharmacy", totalAmount: "$19.99"),
+            contactInfo: nil,
+            suggestedKind: .receipt,
+            suggestedAutoTitle: nil
+        )
+        XCTAssertTrue(committedTrashed)
+        let stillTrashed = try await repo.loadDocument(id: staleTarget.id)
+        XCTAssertTrue(stillTrashed.isTrashed, "Delayed OCR metadata commit must NEVER overwrite trashedAt!")
+
+        try await repo.permanentlyDeleteDocument(id: staleTarget.id)
+        let resurrected = try await repo.commitOCRMetadataIfCurrent(
+            docID: staleTarget.id,
+            pageID: staleTarget.pages[0].id,
+            expectedProcessingRevision: staleTarget.pages[0].edits.processingRevision,
+            receiptInfo: ExtractedReceiptInfo(merchant: "Ghost", totalAmount: "$1.00"),
+            contactInfo: nil,
+            suggestedKind: .receipt,
+            suggestedAutoTitle: nil
+        )
+        XCTAssertFalse(resurrected)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repo.manifestURL(for: staleTarget.id).path))
+
+        // 6. Full Reset blocks while active lease exists, inspects damaged data honestly, wipes completely, and rejects stale generation!
+        _ = try await repo.mutateOrganizationCatalog { cat in
+            _ = try OrganizationEngine.createFolder(name: "Taxes", in: &cat)
+            _ = try OrganizationEngine.createOrFindTag(name: "2027", in: &cat)
+        }
+        // Add an unreadable corrupt doc directory to verify reset handles damaged vaults cleanly
+        let corruptDir = repo.documentDirectory(for: UUID())
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        try Data("{corrupt".utf8).write(to: corruptDir.appendingPathComponent("manifest.json"))
+
+        let inv = await repo.inspectResetInventory()
+        XCTAssertEqual(inv.activeDocumentCount, 2)
+        XCTAssertEqual(inv.folderCount, 1)
+        XCTAssertEqual(inv.tagCount, 1)
+        XCTAssertEqual(inv.unreadableItemCount, 1)
+
+        let blockingLease = try await repo.acquireExportLease(for: activeIDs[3])
+        do {
+            _ = try await repo.resetAllLocalData()
+            XCTFail("Full reset MUST block while an export lease is active!")
+        } catch let err as RepositoryError {
+            if case .blockedByActiveOperation = err {
+                // Expected!
+            } else {
+                XCTFail("Unexpected RepositoryError: \(err)")
+            }
+        }
+        await repo.releaseExportLease(blockingLease.leaseID)
+
+        let oldGen = await repo.libraryGeneration
+        let newGen = try await repo.resetAllLocalData(expectedGeneration: oldGen)
+        XCTAssertNotEqual(oldGen, newGen)
+        let afterResetDocs = try await repo.listDocuments(includeTrashed: true)
+        XCTAssertTrue(afterResetDocs.isEmpty)
+        let afterResetInv = await repo.inspectResetInventory()
+        XCTAssertEqual(afterResetInv, ResetInventory(activeDocumentCount: 0, trashedDocumentCount: 0, folderCount: 0, tagCount: 0, unreadableItemCount: 0))
+
+        // Stale async OCR commit carrying pre-reset generation MUST be rejected!
+        do {
+            _ = try await repo.saveOCRRecord(
+                docID: activeIDs[3],
+                pageID: UUID(),
+                record: OCRPageRecord(processingRevision: 1, lines: []),
+                expectedGeneration: oldGen
+            )
+            XCTFail("Stale pre-reset generation must be rejected!")
+        } catch let err as RepositoryError {
+            XCTAssertEqual(err, .staleLibraryGeneration)
+        }
+
+        // 7. M9.1 P0.2: Stale marker in `.finalizingAppCleanup` alongside BRAND-NEW post-reset scans MUST NEVER delete the new scans!
+        let postResetDoc = try await repo.createDocument(title: "Brand New Post-Reset Scan")
+        _ = try await repo.appendCapturedPage(to: postResetDoc.id, originalData: jpeg)
+        let staleMarker = ResetPendingMarker(
+            resetID: UUID(),
+            oldGeneration: oldGen,
+            pendingVaultPath: "/tmp/nonexistent-old-vault-\(UUID().uuidString)",
+            phase: .finalizingAppCleanup
+        )
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        try enc.encode(staleMarker).write(to: repo.resetMarkerURL)
+        let staleMarkerRec = try await repo.recoverInterruptedWrites()
+        XCTAssertTrue(staleMarkerRec.completedPendingReset)
+        let survivedNewDocs = try await repo.listDocuments(includeTrashed: false)
+        XCTAssertEqual(survivedNewDocs.map(\.id), [postResetDoc.id], "P0.2: Stale marker in finalizingAppCleanup must NEVER delete post-reset library!")
+
+        // 8. M9.1 P0.2: Crash in `.oldVaultMoved` removes moved pending vault cleanly & leaves clean empty library!
+        let vaultRootURL = await repo.rootURL
+        let pendingDir = vaultRootURL.deletingLastPathComponent().appendingPathComponent(".fake-resetting-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.moveItem(at: vaultRootURL, to: pendingDir)
+        let movedMarker = ResetPendingMarker(
+            resetID: UUID(),
+            oldGeneration: newGen,
+            pendingVaultPath: pendingDir.path,
+            phase: .oldVaultMoved
+        )
+        try enc.encode(movedMarker).write(to: repo.resetMarkerURL)
+
+        let crashRec = try await repo.recoverInterruptedWrites()
+        XCTAssertTrue(crashRec.completedPendingReset)
+        XCTAssertEqual(crashRec.salvagedPageCount, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pendingDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repo.resetMarkerURL.path))
+        let docsAfterCrashReset = try await repo.listDocuments(includeTrashed: true)
+        XCTAssertTrue(docsAfterCrashReset.isEmpty)
+
+        // 9. M9.1 P0.4: Stale pre-reset `updateExistingDocument` fails with `.staleLibraryGeneration` and NEVER resurrects old doc!
+        do {
+            try await repo.updateExistingDocument(postResetDoc, expectedGeneration: oldGen)
+            XCTFail("P0.4: Stale pre-reset updateExistingDocument must fail!")
+        } catch let err as RepositoryError {
+            XCTAssertEqual(err, .staleLibraryGeneration)
+        }
+
+        // Immediately creating a fresh scan after reset works cleanly!
+        let freshAfterReset = try await repo.createDocument(title: "Brand New Scan")
+        let (freshSaved, _) = try await repo.appendCapturedPage(to: freshAfterReset.id, originalData: jpeg)
+        let pdfOut = tmpDir.appendingPathComponent("post_reset.pdf")
+        let pdfRes = try await SearchablePDFEngine.exportPDF(document: freshSaved, repository: repo, destinationURL: pdfOut)
+        XCTAssertEqual(pdfRes.pageCount, 1)
+    }
+
     private func currentPhysicalFootprintMiB() -> Double {
         Self.samplePhysicalFootprintMiB()
     }
