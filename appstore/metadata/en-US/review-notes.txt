@@ -1,0 +1,13 @@
+Thank you for reviewing Paperkeep!
+
+1. No Login / Zero Paywall:
+Paperkeep is 100% free with no accounts, no sign-in, no in-app purchases, and no subscriptions. Every feature is immediately available upon launch.
+
+2. Offline & Private by Design:
+Paperkeep contains zero networking code, zero analytics, and zero third-party SDKs. All document detection, perspective cropping, enhancement, Apple Vision OCR, and searchable PDF generation execute 100% locally on device. You can verify full functionality in Airplane Mode.
+
+3. Testing Guide:
+- Camera Scanning: Tap the large "Scan" button on Home and grant camera access. Point at any letter, receipt, or card (automatic capture triggers when held steady, or tap the large centered white shutter button at any time). Tap "Done" to review, sign, edit, copy OCR text, share PDF, or AirPrint.
+- Dual-Sided Card Mode: Scanning a wallet-sized card automatically prompts "Front saved. Turn the card over to scan the back" and combines both sides onto one printable Letter/A4 PDF sheet.
+- Photo / PDF Import (also works if camera access is declined): Tap "Import Photo or PDF" on Home to choose images from Photos or existing PDFs from Files.
+- Accessibility: Supports Dynamic Type through AX5, VoiceOver announcements, Reduce Motion, accessible page reordering buttons, and a 30-day Trash Archive inside Settings.

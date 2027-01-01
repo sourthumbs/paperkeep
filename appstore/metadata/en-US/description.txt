@@ -1,0 +1,26 @@
+Paperkeep is a calm, fast, 100% free document scanner built to just work — with zero subscriptions, zero paywalls, zero watermarks, zero ads, and zero accounts.
+
+Most scanner apps lock basic features like searchable PDFs, signing, or multi-page exports behind expensive weekly subscriptions. Paperkeep gives every feature away for free, forever, and keeps every scan privately on your iPhone.
+
+DESIGNED FOR CALM CLARITY
+• One unmistakable Scan button — no confusing modes, pop-ups, or upsell walls.
+• Large, easy-to-read buttons built for older adults and everyday users alike, supporting Apple's largest Accessibility Dynamic Type sizes (through AX5), VoiceOver, and Reduce Motion.
+• Swipe-to-delete is off by default, and deleted scans rest safely in a 30-day Trash Archive so nothing is ever lost by accident.
+
+SCANS EVERY KIND OF PAPER
+• Letters & Multi-Page Documents — Automatic edge detection with tremor-tolerant capture and an always-available manual shutter button.
+• Front & Back ID / Insurance Cards — Automatically recognizes card proportions, prompts you to turn the card over, and places both sides cleanly on one printable page.
+• Receipts — Automatically reads store names, dates, and totals on device.
+• Business Cards — One-tap Add to Contacts without ever uploading your contacts.
+• Book Spreads — Split a two-page open book scan into two separate crisp pages.
+• Photos & Existing PDFs — Import images or multi-page PDFs while keeping original PDF text sharp.
+
+SEARCHABLE PDFs, SIGNING & 3-TAP SHARING
+• Every scan runs on-device Apple Vision text recognition so your PDFs are instantly searchable and you can copy any words off the page.
+• Sign documents with your finger or Apple Pencil in black or blue ink, with Stroke Undo.
+• Rotate, adjust all four crop corners with generous handles, choose ink-safe readability looks, reorder pages with drag-and-drop or accessible Move buttons, and undo any edit.
+• Share PDFs via Mail, Messages, AirDrop, or Files, print directly via AirPrint, or save pages to Photos.
+
+PRIVATE BY ARCHITECTURE
+• Zero internet servers, zero analytics, zero tracking, and zero third-party SDKs.
+• Your documents are protected by iOS file encryption and hidden automatically in the iOS app switcher.
